@@ -112,7 +112,10 @@ def protected_source(path):
 
 class TransferEngine:
     def __init__(self, root, catalog, fault=None, retain_sources=False):
-        self.root = Path(root).resolve()
+        configured_root = Path(root).absolute()
+        if configured_root.is_symlink() or configured_root.is_junction():
+            raise ValueError('Select a physical root directory, not a link or junction.')
+        self.root = configured_root.resolve()
         self.catalog = catalog
         self.fault = fault or (lambda phase, manifest: None)
         self.retain_sources = retain_sources

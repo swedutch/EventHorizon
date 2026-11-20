@@ -5,7 +5,7 @@ import subprocess
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from PIL import Image, ExifTags
-from .dependencies import enable_heif
+from .dependencies import enable_heif, exiftool
 
 enable_heif()
 
@@ -14,11 +14,24 @@ MEDIA = VIDEO | {'.jpg', '.jpeg', '.png', '.heic', '.heif', '.cr3', '.cr2', '.ne
 EVENT = re.compile(r'^\d{4}(?:-\d{2}-\d{2}(?: to (?:\d{4}-)?\d{2}-\d{2})?)? .+')
 
 
-def capture(path, timezone):
+def extract_batch(paths):
+    exe = exiftool()
+    if not exe:
+        return {}
+    try:
+        values = json.loads(subprocess.check_output([exe, '-j', '-n', '-fast2', *map(str, paths)],
+            timeout=60, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)))
+        from pathlib import Path
+        return {str(Path(value['SourceFile']).resolve()): value for value in values}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def capture(path, timezone, extracted=None):
     zone = ZoneInfo(timezone)
-    raw = {}
-    exe = shutil.which('exiftool')
-    if exe:
+    raw = extracted or {}
+    exe = exiftool()
+    if exe and extracted is None:
         try:
             raw = json.loads(subprocess.check_output([exe, '-j', '-n', str(path)],
                   timeout=20, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)))[0]
@@ -43,9 +56,13 @@ def capture(path, timezone):
             if dt.tzinfo is None and offset:
                 dt = datetime.fromisoformat(dt.isoformat() + str(offset))
             aware = dt.tzinfo is not None
-            return (dt if aware else dt.replace(tzinfo=zone)).timestamp(), {
+            quicktime = key == 'CreateDate' and str(raw.get('FileType', '')).upper() in {'MP4', 'MOV', 'M4V'}
+            assumed_zone = ZoneInfo('UTC') if quicktime else zone
+            result = (dt if aware else dt.replace(tzinfo=assumed_zone)).timestamp()
+            return result, {
                 'raw': raw, 'source': key, 'confidence': 'high' if aware else 'medium',
-                'timezone': 'explicit' if aware else timezone, 'offset_seconds': 0}
+                'timezone': 'explicit' if aware else str(assumed_zone), 'offset_seconds': 0,
+                'assumption': 'QuickTime container time interpreted as UTC; some cameras violate this convention' if quicktime else 'local camera time' if not aware else ''}
         except ValueError:
             pass
     match = re.search(r'(20\d{6})[_-]?(\d{6})?', path.stem)

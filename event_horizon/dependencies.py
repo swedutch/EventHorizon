@@ -1,4 +1,16 @@
 import shutil
+from pathlib import Path
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def exiftool():
+    installed = shutil.which('exiftool')
+    if installed:
+        return installed
+    folder = Path(__file__).resolve().parents[1] / 'tools' / 'exiftool'
+    matches = list(folder.glob('**/exiftool.exe'))
+    return str(matches[0]) if matches else None
 
 
 def ffmpeg():

@@ -1,0 +1,52 @@
+# Validation record
+
+Recorded November 19, 2026 (America/Los_Angeles), on the development Windows machine with project-local Python 3.12.14. Installed versions are in `requirements-lock.txt`. ExifTool 13.64 was installed from its official Windows distribution; FFmpeg is supplied by imageio-ffmpeg.
+
+## Automated checks
+
+**32 tests pass.** The suite exercises:
+
+- Inclusive S/F selection, single-item selection, backward selection, final-item F, and exclusions.
+- Single-day/multi-day folder naming and invalid descriptions.
+- Bulk verified assignment and durable verified Undo.
+- Existing-event assignment independent of timestamps and recoverable quarantine deletion.
+- Existing filename collisions, Undo source collisions, and edited destination refusal.
+- Copy failure, simulated disk-full write failure, checksum mismatch, and attempted source mutation while locked.
+- Injected interruption at planned, hashed, copied-file, verified, finalizing, finalized, cleaning, and complete boundaries.
+- Six **separate-process abrupt exits** via `os._exit`, followed by reopening SQLite and inspecting actual surviving copies.
+- Root containment and unsafe paths.
+- External additions, removal, rename, and Explorer-style restoration with stable identities.
+- Camera subdirectories, event-folder exclusion, root switching, and Unicode/space-containing roots.
+- Pixel UTC timestamps, local EXIF timestamps, and low-confidence filesystem fallback.
+- Actual HEIC decoding, generated H.264 MP4 playback with a valid received video frame, play/pause, and video-poster decoding.
+- Qt keyboard navigation, cache preservation after removal, selection-change flags, read-only default, explicit root authorization, inclusive GUI event commits, next-item advancement, and Undo through the worker/UI.
+- Bidirectional full-screen-resolution cache lookup, LRU budget eviction, and persistent thumbnail creation.
+
+Run:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -s --junitxml=test-results\pytest.xml
+```
+
+The local JUnit artifact is `test-results/pytest.xml`, intentionally ignored by Git. Tests use only generated files under pytest temporary directories. Initial hard-link publication failed inside the sandbox and passed outside it; publication was subsequently replaced by a Windows no-replace, write-through rename of the verified temporary copy. The final suite passes inside the sandbox.
+
+## Performance observations
+
+| Workload | Measured result |
+| --- | --- |
+| 10,000 generated JPEG files, five source camera folders | 18.53 seconds cold metadata/catalog scan |
+| Same 10,000 files, unchanged | 2.73 seconds full reconciliation |
+| 16 synthetic 12MP JPEGs decoded for 1280×720 view | About 66–76 ms median cold decode across runs |
+| Same decoded images, forward/back cache hits | 0.002–0.005 ms p95 lookup |
+| Decoded cache storage for that set | 42.2 MiB |
+| Actual Qt rendering, 12 warmed forward/back transitions | 2.91 ms median, 6.02 ms p95 in the final rendered check |
+
+Cache lookup timings are **not** end-to-end navigation times. The Qt figure includes conversion/render preparation in an offscreen window; it does not include a physical monitor's refresh latency. The 10,000-file corpus uses small generated JPEGs, while the decode benchmark uses 12MP images. These are reproducible baselines, not throughput guarantees for arbitrary cameras, large videos, NAS roots, or cold storage.
+
+Reproduce using `scripts/benchmark_catalog.py`, `scripts/render_smoke.py`, and `tests/test_viewer.py`. The render script writes `test-results/viewer.png` and `viewer-measurements.json`; the actual rendered layout was inspected. A font-loading issue specific to Qt's offscreen platform was corrected in the render script, and filmstrip item widths were improved after inspection.
+
+## Native desktop validation boundary
+
+The Windows application was launched against 24 synthetic demo JPEGs in read-only mode. The Windows computer-use helper failed to bind its reported window, returning an owner-identity mismatch even though the owner strings matched. Native manual visual inspection through that helper was therefore not completed. The actual Qt UI was rendered and inspected independently, and its interactions were exercised through QTest and controller integration tests.
+
+No real archive was selected, write-enabled, reorganized, deleted, or rotated during development. Physical power loss, every RAW camera model, and network filesystem failure behavior remain unvalidated; see `LIMITATIONS.md`.

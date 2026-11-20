@@ -6,6 +6,8 @@ from PIL import Image
 from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QMessageBox, QInputDialog, QDialog
 from event_horizon.viewer import Viewer
 from event_horizon.cache import ImageCache
 from event_horizon.indexer import Item
@@ -81,3 +83,57 @@ def test_bidirectional_cache_latency_and_lru(tmp_path):
     cache.budget = 4 * 1024 * 1024
     cache.put(('new',), cache.decode(items[0], 1280, 720))
     assert cache.bytes <= cache.budget
+
+
+def test_gui_assignment_final_boundary_next_item_and_undo(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    root = tmp_path / 'only synthetic'
+    root.mkdir()
+    for n in range(8):
+        Image.new('RGB', (640, 480), (n * 25, 50, 90)).save(root / f'20260614_1200{n:02}.jpg')
+    window = Viewer(tmp_path / 'state', str(root))
+    errors = []
+    window.show_message = errors.append
+    window.show()
+    confirmations = []
+    def authorize(parent, title, text):
+        confirmations.append(text)
+        return QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QMessageBox, 'question', authorize)
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *a, **kw: ('Synthetic event', True))
+    timer = QTimer()
+    def accept_preview():
+        modal = QApplication.activeModalWidget()
+        if isinstance(modal, QDialog) and modal.windowTitle() == 'Review verified transfer':
+            modal.accept()
+    timer.timeout.connect(accept_preview)
+    timer.start(20)
+    try:
+        wait(app, lambda: len(window.items) == 8)
+        assert window.read_only
+        window.enable_writes()
+        assert str(root) in confirmations[0]
+        window.navigate(2)
+        window.mark_start()
+        window.navigate(2)
+        next_path = window.items[5].path
+        window.finish_event()
+        wait(app, lambda: len(window.items) == 5 and not window.busy)
+        assert window.current().path == next_path
+        assert len(list((root / '2026-06-14 Synthetic event').glob('*.jpg'))) == 3
+        window.undo()
+        wait(app, lambda: len(window.items) == 8 and not window.busy)
+        window.navigate(100)
+        window.mark_start()
+        final_path = window.current().path
+        window.finish_event()
+        wait(app, lambda: len(window.items) == 7 and not window.busy)
+        assert not os.path.exists(final_path)
+        window.undo()
+        wait(app, lambda: len(window.items) == 8 and not window.busy)
+        assert os.path.exists(final_path)
+        assert not errors
+    finally:
+        timer.stop()
+        window.close()
+        app.processEvents()

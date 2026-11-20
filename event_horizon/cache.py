@@ -8,7 +8,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from PySide6.QtGui import QImage
 from .metadata import VIDEO
-from .dependencies import ffmpeg, enable_heif
+from .dependencies import ffmpeg, enable_heif, exiftool
 
 enable_heif()
 
@@ -65,11 +65,15 @@ class ImageCache:
         try:
             im = Image.open(source or path)
         except Exception:
-            exe = shutil.which('exiftool')
+            exe = exiftool()
             if not exe:
                 raise
-            data = subprocess.check_output([exe, '-b', '-PreviewImage', str(path)], timeout=20,
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            data = b''
+            for tag in ('PreviewImage', 'JpgFromRaw', 'ThumbnailImage'):
+                data = subprocess.check_output([exe, '-b', '-' + tag, str(path)], timeout=20,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                if data:
+                    break
             im = Image.open(io.BytesIO(data))
         with im:
             im.draft('RGB', (width, height))

@@ -1,0 +1,87 @@
+# Event Horizon
+
+A native Windows 11, keyboard-first photo/video viewer and verified media organizer. Python 3.12, PySide6, QtMultimedia, Pillow/HEIF, ExifTool, FFmpeg, watchdog, and SQLite.
+
+**Every root opens read-only.** Browsing never organizes or deletes media. Ctrl+W asks you to authorize the named root for the current session. No NAS transfer is performed.
+
+## Start
+
+On this checkout, the project-local `.venv` and ExifTool are already installed. Double-click **Launch Event Horizon.cmd**. Press **Ctrl+O** to select a media root. The last root and viewed item are restored on subsequent launches, still read-only.
+
+For a fresh checkout on Windows 11:
+
+1. Install Python 3.12 (64-bit) with the Python launcher.
+2. Double-click **Setup.cmd**. It installs dependencies into `.venv`, including a local FFmpeg binary and HEIC decoder. It also attempts a project-local ExifTool installation.
+3. Double-click **Launch Event Horizon.cmd**.
+
+Nothing changes your system Python or system PATH. If automatic ExifTool setup is unavailable, follow the [official Windows installation instructions](https://exiftool.org/install.html): put `exiftool.exe` and its adjacent `exiftool_files` directory under `tools/exiftool/`, or install it on PATH. ExifTool integration works without writing metadata to originals.
+
+Command-line launch:
+
+```powershell
+.\.venv\Scripts\python.exe -m event_horizon --root "D:\Your Media Folder"
+```
+
+The default state location is `%LOCALAPPDATA%\EventHorizon`; `--state-dir PATH` overrides it. The SQLite catalog/journal and thumbnail cache live there, outside the media root.
+
+## Organize an event
+
+Navigate to the first file and press **S**. Navigate freely, then press **F** on the last file. **Both endpoints are included, including the final item in the collection.** Press **X** to exclude/reinclude individual files while retaining the range.
+
+Enter the event description. The review shows the date-derived folder name, first/last capture dates, file count, byte count, destination, and every source file. Existing destination filenames and duplicate basenames are refused. An existing event folder is explicitly identified before adding files. Cancel preserves the selection and viewer position.
+
+Examples: `2026-06-14 Sailing`, `2026-07-26 to 08-08 Sweden`, `2026 Misc`. Cross-year ranges include the second year. Use distinct descriptions for separate events on one day.
+
+Selections retain an identity snapshot. External additions are not silently included; missing files are omitted only in an explicitly revised review. Any timeline change during the confirmation itself causes a safe refusal and a request to review again.
+
+**A** opens a searchable picker of event-named direct child folders, including previous sessions. Recent destinations come first. Timestamps never restrict assignment. A affects the current file and preserves an active S/F snapshot. **M** assigns the current file to its capture-year Misc folder.
+
+After a successful transfer the viewer selects the next unorganized item. Event folders, hidden folders, transfer artifacts, and quarantine are excluded from the timeline. Source camera subdirectories are scanned recursively; links and junctions are skipped.
+
+## Keyboard reference
+
+| Key | Action |
+| --- | --- |
+| Left / Right | Previous / next |
+| Home / End | First / last |
+| Space | Video play / pause |
+| S / F | Inclusive event start / finish |
+| X | Exclude/reinclude current file in pending range |
+| A / M | Existing event / yearly Misc |
+| Delete | Verified transfer into recoverable quarantine |
+| Ctrl+Z | Checksum-verified Undo |
+| Ctrl+, / Ctrl+. | Counterclockwise / clockwise display rotation |
+| Tab | Filmstrip |
+| Z | Full-resolution view, with scrollbars |
+| F11 | Full screen / window |
+| Esc | Close overlay, exit zoom, or leave full screen |
+| Ctrl+O | Select root |
+| Ctrl+W | Enable organizing with named-root confirmation / return to read-only |
+| Ctrl+T | Set local camera IANA timezone |
+| Ctrl+B | Set decoded-image RAM budget |
+| Ctrl+R | Inspect actual files for incomplete operations |
+| F1 | Shortcut help |
+| Alt+F4 | Close; waits for an active organization operation |
+
+Dialog typing is isolated from viewer shortcuts. Rotation is persistent, nondestructive display orientation; it never recompresses JPEGs or rewrites RAW files.
+
+## Safety and recovery
+
+Assignments copy to unique destination temporary files, flush, independently hash-read each copy, and verify the **entire batch** before source cleanup. Publication cannot overwrite an existing name. Source and destination locks protect verified bytes through cleanup. SQLite records explicit transaction states and per-file cleanup progress.
+
+Deletion uses `.event-horizon-trash/<transaction>/` under the root. It is recoverable with Ctrl+Z and has **no automatic expiry or purge**. This deliberately uses the application's verified journal instead of depending on Explorer Recycle Bin integration. Undo restores the original path by the same copy/verify/remove protocol; collisions or edited destination bytes stop it safely.
+
+Read [SAFETY.md](docs/SAFETY.md) before relying on recovery. Incomplete transfers are never silently purged or automatically retried. The startup/ Ctrl+R report inspects actual source, destination, and temporary bytes and compares them with journal hashes. Ambiguous interrupted operations require manual review.
+
+## Validation
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -s --junitxml=test-results\pytest.xml
+.\.venv\Scripts\python.exe scripts\create_demo.py
+.\.venv\Scripts\python.exe scripts\render_smoke.py
+.\.venv\Scripts\python.exe scripts\benchmark_catalog.py
+```
+
+Tests create synthetic files in disposable directories. The demo generator writes only the ignored project `demo-media` folder. The render check opens only that synthetic root, read-only. The 10,000-file benchmark uses a temporary directory and removes only its own synthetic collection.
+
+See [test results and measured performance](docs/VALIDATION.md), [architecture](docs/ARCHITECTURE.md), and [known limitations](docs/LIMITATIONS.md). Hardware power-loss tolerance, every camera's RAW variant, and every network filesystem have not been proven by these tests.

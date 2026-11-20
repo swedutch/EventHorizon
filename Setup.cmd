@@ -6,6 +6,8 @@ if not exist ".venv\Scripts\python.exe" (
 )
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto fail
+".venv\Scripts\python.exe" scripts\install_exiftool.py
+if errorlevel 1 echo Optional ExifTool installation failed. See README for manual setup.
 echo Setup complete. Open Launch Event Horizon.cmd.
 pause
 exit /b 0

@@ -30,12 +30,16 @@ class Worker(QObject):
     restored = Signal(object)
     initialized = Signal(object)
     previewed = Signal(object)
+    progress = Signal(str, object)
     def __init__(self, database):
         super().__init__()
         self.database = database
         self.indexer = None
         self.catalog = None
         self.observer = None
+        self.dirty = True
+        self.last_scan = 0
+        self.last_items = []
 
     @Slot(object)
     def command(self, request):
@@ -51,6 +55,9 @@ class Worker(QObject):
                     self.observer.join()
                 root, timezone = data
                 self.indexer = Indexer(root, self.catalog, timezone)
+                self.last_items = []
+                self.dirty = True
+                self.last_scan = 0
                 self.catalog.set('last_root', root)
                 self.restored.emit(self.catalog.get('session:' + root, {}))
                 self.observer = Observer()
@@ -65,7 +72,12 @@ class Worker(QObject):
                 if report:
                     self.message.emit('Incomplete transactions — no files were removed automatically.\n\n' + '\n\n'.join(report))
             elif action == 'scan' and self.indexer:
-                self.scanned.emit(str(self.indexer.root), self.indexer.scan())
+                root = str(self.indexer.root)
+                if self.dirty or self.indexer.unsettled or time.monotonic() - self.last_scan >= 15:
+                    self.dirty = False
+                    self.last_scan = time.monotonic()
+                    self.last_items = self.indexer.scan(lambda items: self.progress.emit(root, items))
+                self.scanned.emit(root, self.last_items)
             elif action == 'save':
                 key, value = data
                 self.catalog.set(key, value)
@@ -87,6 +99,7 @@ class Worker(QObject):
             elif action == 'transfer':
                 pairs, kind = data
                 TransferEngine(self.indexer.root, self.catalog).transfer(pairs, kind)
+                self.dirty = True
                 if kind == 'assignment':
                     destination = str(Path(pairs[0][1]).parent)
                     key = 'recent:' + str(self.indexer.root)
@@ -94,6 +107,7 @@ class Worker(QObject):
                 self.finished.emit(kind)
             elif action == 'undo':
                 TransferEngine(self.indexer.root, self.catalog).undo()
+                self.dirty = True
                 self.finished.emit('undo')
             elif action == 'recovery' and self.indexer:
                 report = TransferEngine(self.indexer.root, self.catalog).recovery_report()
@@ -162,6 +176,10 @@ class Viewer(QMainWindow):
         layout.addWidget(self.overlay)
         self.filmstrip = QListWidget()
         self.filmstrip.setFlow(QListWidget.Flow.LeftToRight)
+        self.filmstrip.setViewMode(QListWidget.ViewMode.IconMode)
+        self.filmstrip.setWrapping(False)
+        self.filmstrip.setGridSize(QSize(160, 90))
+        self.filmstrip.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.filmstrip.setIconSize(QSize(100, 65))
         self.filmstrip.setMaximumHeight(110)
         self.filmstrip.hide()
@@ -179,6 +197,7 @@ class Viewer(QMainWindow):
         self.request.connect(self.worker.command)
         self.stopping.connect(self.worker.stop, Qt.ConnectionType.BlockingQueuedConnection)
         self.worker.scanned.connect(self.accept_scan)
+        self.worker.progress.connect(self.accept_progress)
         self.worker.message.connect(self.show_message)
         self.worker.finished.connect(self.operation_finished)
         self.worker.events.connect(self.pick_event)
@@ -263,6 +282,11 @@ class Viewer(QMainWindow):
             self.update_overlay()
         self.update_filmstrip()
 
+    def accept_progress(self, root, items):
+        self.accept_scan(root, items)
+        if root == self.root:
+            self.scan_pending = True
+
     def restore_session(self, value):
         self.saved = value
         self.rotation = value.get('rotation', {})
@@ -340,6 +364,14 @@ class Viewer(QMainWindow):
         if self.closing:
             return
         self.jobs.pop(key, None)
+        if key[2:] == (200, 130):
+            if image is not None and not image.isNull():
+                for n in range(self.filmstrip.count()):
+                    row = self.filmstrip.item(n)
+                    index = row.data(Qt.ItemDataRole.UserRole)
+                    if index < len(self.items) and self.items[index].identity == key[0]:
+                        row.setIcon(QIcon(QPixmap.fromImage(image)))
+            return
         item = self.current()
         if not item or key != (item.identity, item.signature, *self.dimensions()):
             return
@@ -382,11 +414,25 @@ class Viewer(QMainWindow):
         self.filmstrip.clear()
         for n in range(max(0, self.position - 6), min(len(self.items), self.position + 7)):
             item = self.items[n]
-            row = QListWidgetItem(('▶ ' if n == self.position else '') + Path(item.path).name)
+            row = QListWidgetItem(('> ' if n == self.position else '') + Path(item.path).name)
             row.setData(Qt.ItemDataRole.UserRole, n)
             cached = self.cache.get((item.identity, item.signature, *self.dimensions()))
+            thumb_key = (item.identity, item.signature, 200, 130)
+            if cached is None:
+                cached = self.cache.get(thumb_key)
             if cached is not None:
                 row.setIcon(QIcon(QPixmap.fromImage(cached)))
+            elif thumb_key not in self.jobs:
+                future = self.executor.submit(self.cache.decode, item, 200, 130)
+                self.jobs[thumb_key] = future
+                def done(job, key=thumb_key):
+                    if job.cancelled():
+                        return
+                    try:
+                        self.decoded.ready.emit(key, job.result(), '')
+                    except Exception as exc:
+                        self.decoded.ready.emit(key, None, str(exc))
+                future.add_done_callback(done)
             self.filmstrip.addItem(row)
 
     def toggle_filmstrip(self):
@@ -588,7 +634,21 @@ class Viewer(QMainWindow):
             self.request.emit(('save', ('budget', self.cache.budget)))
 
     def show_message(self, text):
-        QMessageBox.information(self, 'Event Horizon', text)
+        if len(text) < 1800:
+            QMessageBox.information(self, 'Event Horizon', text)
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Event Horizon — detailed report')
+        dialog.resize(900, 600)
+        layout = QVBoxLayout(dialog)
+        report = QTextEdit()
+        report.setReadOnly(True)
+        report.setPlainText(text)
+        layout.addWidget(report)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def help(self):
         self.show_message('Left/Right: previous/next • Home/End: first/last\nSpace: video play/pause\nS: mark start • F: inclusive finish • X: exclude/include\nA: existing event • M: year Misc • Delete: recoverable quarantine\nCtrl+Z: verified Undo • Ctrl+W: authorize root for this session\nCtrl+, / Ctrl+.: nondestructive display rotation\nTab: filmstrip • F11: full screen • Esc: leave overlay/full screen\nZ: full-resolution scrollable view • Ctrl+O: choose root\nCtrl+T: timezone • Ctrl+B: RAM budget • Ctrl+R: recovery report\nAlt+F4: exit\n\nRotation changes only the view; original bytes are never rewritten.')
