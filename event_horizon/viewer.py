@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from PySide6.QtCore import QObject, QThread, Signal, Slot, QTimer, Qt, QSize
-from PySide6.QtGui import QPixmap, QTransform, QShortcut, QKeySequence, QIcon
+from PySide6.QtGui import QPixmap, QTransform, QShortcut, QKeySequence, QIcon, QColor, QBrush
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel,
     QFileDialog, QMessageBox, QInputDialog, QDialog, QLineEdit, QListWidget,
     QDialogButtonBox, QStackedWidget, QListWidgetItem, QTextEdit, QScrollArea)
@@ -20,6 +20,7 @@ from .metadata import VIDEO, EVENT, event_name
 from .cache import ImageCache
 from .selection import Selection
 from .transfers import TransferEngine
+from .chrome import ViewerChrome
 
 
 class Worker(QObject):
@@ -31,6 +32,7 @@ class Worker(QObject):
     initialized = Signal(object)
     previewed = Signal(object)
     progress = Signal(str, object)
+    event_scanned = Signal(str, object)
     def __init__(self, database):
         super().__init__()
         self.database = database
@@ -40,6 +42,7 @@ class Worker(QObject):
         self.dirty = True
         self.last_scan = 0
         self.last_items = []
+        self.event_indexer = None
 
     @Slot(object)
     def command(self, request):
@@ -48,13 +51,14 @@ class Worker(QObject):
                 self.catalog = Catalog(self.database)
             action, data = request
             if action == 'initialize':
-                self.initialized.emit({'root': self.catalog.get('last_root'), 'timezone': self.catalog.get('timezone', 'America/Los_Angeles'), 'budget': self.catalog.get('budget', 1024 * 1024 * 1024)})
+                self.initialized.emit({'root': self.catalog.get('last_root'), 'timezone': self.catalog.get('timezone', 'America/Los_Angeles'), 'budget': self.catalog.get('budget', 1024 * 1024 * 1024), 'thumbnail_size': self.catalog.get('thumbnail_size', 200), 'toolbar_pinned': self.catalog.get('toolbar_pinned', False)})
             elif action == 'root':
                 if self.observer:
                     self.observer.stop()
                     self.observer.join()
                 root, timezone = data
                 self.indexer = Indexer(root, self.catalog, timezone)
+                self.event_indexer = None
                 self.last_items = []
                 self.dirty = True
                 self.last_scan = 0
@@ -78,6 +82,17 @@ class Worker(QObject):
                     self.last_scan = time.monotonic()
                     self.last_items = self.indexer.scan(lambda items: self.progress.emit(root, items))
                 self.scanned.emit(root, self.last_items)
+                if self.event_indexer:
+                    self.event_scanned.emit(str(self.event_indexer.root), self.event_indexer.scan())
+            elif action == 'browse_event' and self.indexer:
+                if data is None:
+                    self.event_indexer = None
+                else:
+                    folder = Path(data)
+                    if folder.parent.resolve() != self.indexer.root or not EVENT.match(folder.name) or folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+                        raise ValueError('Choose an event folder directly under the selected root.')
+                    self.event_indexer = Indexer(folder, self.catalog, self.indexer.timezone)
+                    self.event_scanned.emit(str(self.event_indexer.root), self.event_indexer.scan())
             elif action == 'save':
                 key, value = data
                 self.catalog.set(key, value)
@@ -85,7 +100,7 @@ class Worker(QObject):
                 recent = self.catalog.get('recent:' + str(self.indexer.root), [])
                 folders = [str(p) for p in self.indexer.root.iterdir() if p.is_dir() and EVENT.match(p.name) and not p.is_junction() and not p.is_symlink()]
                 folders.sort(key=lambda p: (p not in recent, recent.index(p) if p in recent else 999, p))
-                self.events.emit(folders)
+                self.events.emit((data, folders))
             elif action == 'preview':
                 items, destination, warning, kind, clear_selection = data
                 names = [Path(i.path).name.casefold() for i in items]
@@ -97,6 +112,8 @@ class Worker(QObject):
                     warning += 'Destination folder already exists; these files will be added to it.\n\n'
                 self.previewed.emit((items, destination, warning, kind, clear_selection))
             elif action == 'transfer':
+                if self.event_indexer:
+                    raise ValueError('Event browsing is always read-only. Return to the queue to organize.')
                 pairs, kind = data
                 TransferEngine(self.indexer.root, self.catalog).transfer(pairs, kind)
                 self.dirty = True
@@ -106,6 +123,8 @@ class Worker(QObject):
                     self.catalog.set(key, [destination] + [p for p in self.catalog.get(key, []) if p != destination][:19])
                 self.finished.emit(kind)
             elif action == 'undo':
+                if self.event_indexer:
+                    raise ValueError('Event browsing is always read-only. Return to the queue to undo.')
                 TransferEngine(self.indexer.root, self.catalog).undo()
                 self.dirty = True
                 self.finished.emit('undo')
@@ -129,7 +148,7 @@ class Decoded(QObject):
     ready = Signal(object, object, str)
 
 
-class Viewer(QMainWindow):
+class Viewer(ViewerChrome, QMainWindow):
     request = Signal(object)
     stopping = Signal()
     def __init__(self, state_dir, root=None):
@@ -153,6 +172,7 @@ class Viewer(QMainWindow):
         self.closing = False
         self.cache = ImageCache(Path(state_dir) / 'thumbnails')
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+        self.thumb_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         self.decoded = Decoded()
         self.decoded.ready.connect(self.image_ready)
         central = QWidget()
@@ -172,8 +192,6 @@ class Viewer(QMainWindow):
         self.stack.addWidget(self.video)
         layout.addWidget(self.stack, 1)
         self.overlay = QLabel('Read-only mode • Ctrl+O open folder • F1 help')
-        self.overlay.setStyleSheet('padding: 12px; color: #cbd5e1; background: #151b25;')
-        layout.addWidget(self.overlay)
         self.filmstrip = QListWidget()
         self.filmstrip.setFlow(QListWidget.Flow.LeftToRight)
         self.filmstrip.setViewMode(QListWidget.ViewMode.IconMode)
@@ -182,10 +200,11 @@ class Viewer(QMainWindow):
         self.filmstrip.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.filmstrip.setIconSize(QSize(100, 65))
         self.filmstrip.setMaximumHeight(110)
+        self.filmstrip.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.filmstrip.hide()
         self.filmstrip.itemActivated.connect(lambda item: self.navigate(item.data(Qt.ItemDataRole.UserRole) - self.position))
+        self.filmstrip.itemClicked.connect(lambda item: self.navigate(item.data(Qt.ItemDataRole.UserRole) - self.position))
         layout.addWidget(self.filmstrip)
-        self.setStyleSheet('QMainWindow,QWidget {background:#080b10;color:#e8edf5;} QLineEdit,QListWidget,QTextEdit {background:#202734;} QPushButton {padding:8px;}')
         self.player = QMediaPlayer()
         self.audio = QAudioOutput()
         self.player.setAudioOutput(self.audio)
@@ -197,6 +216,7 @@ class Viewer(QMainWindow):
         self.request.connect(self.worker.command)
         self.stopping.connect(self.worker.stop, Qt.ConnectionType.BlockingQueuedConnection)
         self.worker.scanned.connect(self.accept_scan)
+        self.worker.event_scanned.connect(self.accept_event_scan)
         self.worker.progress.connect(self.accept_progress)
         self.worker.message.connect(self.show_message)
         self.worker.finished.connect(self.operation_finished)
@@ -205,28 +225,36 @@ class Viewer(QMainWindow):
         self.worker.initialized.connect(lambda settings: self.initialize(settings, root))
         self.worker.previewed.connect(self.show_transfer_preview)
         self.thread.start()
+        self.setup_chrome()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.scan)
         self.timer.start(1500)
-        actions = {'Right': lambda: self.navigate(1), 'Left': lambda: self.navigate(-1),
-            'Home': lambda: self.navigate(-len(self.items)), 'End': lambda: self.navigate(len(self.items)),
+        actions = {key: (lambda k=key: self.spatial_navigation(k)) for key in ('Left', 'Right', 'Up', 'Down', 'Home', 'End', 'PageUp', 'PageDown')}
+        actions.update({
             'Space': self.play_pause, 'Tab': self.toggle_filmstrip, 'F11': self.fullscreen,
             'Ctrl+O': self.open_root, 'F1': self.help, 'Esc': self.escape,
             'S': self.mark_start, 'F': self.finish_event, 'X': self.exclude,
             'A': self.add_existing, 'M': self.misc, 'Delete': self.delete,
             'Ctrl+Z': self.undo, 'Ctrl+,': lambda: self.rotate(-90), 'Ctrl+.': lambda: self.rotate(90),
             'Ctrl+W': self.enable_writes, 'Ctrl+R': lambda: self.request.emit(('recovery', None)),
-            'Z': self.toggle_zoom, 'Ctrl+T': self.set_timezone, 'Ctrl+B': self.set_budget}
+            'Z': self.toggle_zoom, 'Ctrl+T': self.set_timezone, 'Ctrl+B': self.set_budget,
+            'G': self.toggle_grid, 'Return': self.focus_mode, 'Enter': self.focus_mode,
+            'H': self.help, '?': self.help, 'P': self.toggle_pin,
+            'F10': self.open_command_menu,
+            'Ctrl+E': self.browse_events, 'Ctrl+U': self.return_to_queue})
         self.shortcuts = []
         for key, action in actions.items():
             shortcut = QShortcut(QKeySequence(key), self)
-            shortcut.activated.connect(lambda fn=action: fn() if QApplication.activeModalWidget() is None else None)
+            shortcut.activated.connect(lambda fn=action: fn() if QApplication.activeModalWidget() is None and QApplication.activePopupWidget() is None else None)
             self.shortcuts.append(shortcut)
         self.request.emit(('initialize', None))
 
     def initialize(self, settings, requested_root):
         self.timezone = settings['timezone']
         self.cache.budget = settings['budget']
+        self.grid.set_thumbnail_size(settings.get('thumbnail_size', 200))
+        self.pinned = settings.get('toolbar_pinned', False)
+        self.pin_button.setChecked(self.pinned)
         root = requested_root or settings['root']
         if root:
             self.set_root(root)
@@ -238,6 +266,8 @@ class Viewer(QMainWindow):
         if self.busy:
             return
         self.save_session()
+        self.event_folder = None
+        self.queue_items = []
         self.player.stop()
         self.root = str(Path(root).absolute())
         self.read_only = True
@@ -246,6 +276,7 @@ class Viewer(QMainWindow):
         self.saved = {}
         self.position = 0
         self.scan_pending = False
+        self.grid.set_items([], self.timezone)
         self.request.emit(('root', (self.root, self.timezone)))
         self.image.setText('Indexing… New roots always open read-only.')
         self.stack.setCurrentWidget(self.canvas)
@@ -267,6 +298,16 @@ class Viewer(QMainWindow):
         if self.closing or root != self.root:
             return
         self.scan_pending = False
+        if self.event_folder:
+            self.queue_items = items
+            return
+        self.apply_items(items)
+
+    def accept_event_scan(self, folder, items):
+        if not self.closing and folder == self.event_folder:
+            self.apply_items(items)
+
+    def apply_items(self, items):
         current = self.current()
         identity = getattr(self, 'next_identity', None) or (current.identity if current else self.saved.get('position'))
         self.next_identity = None
@@ -276,6 +317,8 @@ class Viewer(QMainWindow):
             return
         self.items = items
         self.position = next((n for n, i in enumerate(items) if i.identity == identity), min(self.position, max(0, len(items) - 1)))
+        self.grid.set_items(items, self.timezone)
+        self.grid.set_current(self.position, ensure=self.mode == 'grid' and (current is None or not any(i.identity == current.identity for i in items)))
         if not current or not self.current() or (current.identity, current.signature, current.path) != (self.current().identity, self.current().signature, self.current().path):
             self.display()
         else:
@@ -295,7 +338,7 @@ class Viewer(QMainWindow):
             self.selection = Selection(pending['snapshot'], pending['start'], set(pending['excluded']))
 
     def save_session(self):
-        if self.root:
+        if self.root and not self.event_folder:
             item = self.current()
             selected = {'snapshot': self.selection.snapshot, 'start': self.selection.start, 'excluded': list(self.selection.excluded)} if self.selection else None
             self.request.emit(('save', ('session:' + self.root, {'position': item.identity if item else None, 'selection': selected, 'rotation': self.rotation})))
@@ -312,6 +355,12 @@ class Viewer(QMainWindow):
         self.started = time.perf_counter()
         self.player.stop()
         item = self.current()
+        if self.mode == 'grid':
+            self.stack.setCurrentWidget(self.grid)
+            self.grid.set_current(self.position)
+            self.grid.refresh_visible()
+            self.update_overlay()
+            return
         if not item:
             self.stack.setCurrentWidget(self.canvas)
             self.image.setText('No unorganized media. Waiting for stable files…\nCtrl+O: choose another folder')
@@ -365,14 +414,22 @@ class Viewer(QMainWindow):
             return
         self.jobs.pop(key, None)
         if key[2:] == (200, 130):
+            self.thumb_jobs.pop(key, None)
+            if error or image is None or image.isNull():
+                self.thumb_failures.add(key)
+            self.grid.viewport().update()
+            if self.mode == 'grid':
+                self.grid.refresh_timer.start(35)
             if image is not None and not image.isNull():
                 for n in range(self.filmstrip.count()):
                     row = self.filmstrip.item(n)
                     index = row.data(Qt.ItemDataRole.UserRole)
-                    if index < len(self.items) and self.items[index].identity == key[0]:
+                    if index < len(self.items) and (self.items[index].identity, self.items[index].signature) == key[:2]:
                         row.setIcon(QIcon(QPixmap.fromImage(image)))
             return
         item = self.current()
+        if self.mode == 'grid':
+            return
         if not item or key != (item.identity, item.signature, *self.dimensions()):
             return
         if Path(item.path).suffix.lower() in VIDEO:
@@ -394,51 +451,52 @@ class Viewer(QMainWindow):
 
     def update_overlay(self):
         item = self.current()
-        mode = 'READ ONLY' if self.read_only else 'ORGANIZING ENABLED'
+        mode = 'EVENT BROWSE · READ ONLY' if self.event_folder else 'READ ONLY · Ctrl+W to authorize' if self.read_only else 'ORGANIZING ENABLED'
         if not item:
             self.overlay.setText(f'{mode} • {self.root} • Ctrl+O open • F1 help')
+            self.update_selection_ui()
             return
         date = datetime.fromtimestamp(item.stamp, ZoneInfo(self.timezone)).strftime('%Y-%m-%d %H:%M:%S %Z')
-        selected = ''
-        if self.selection:
-            selected = ' • S marked; F inclusive; X exclude'
-            if item.identity in self.selection.excluded:
-                selected += ' • EXCLUDED'
-            if self.selection.changed(self.items):
-                selected += ' • TIMELINE CHANGED: review required'
-        self.overlay.setText(f'{mode} • {Path(item.path).name} • {date} • {self.position + 1}/{len(self.items)} • {item.metadata.get("confidence", "")} confidence{selected}')
+        self.overlay.setText(f'{mode} • {Path(item.path).name} • {date} • {self.position + 1}/{len(self.items)} • {item.metadata.get("confidence", "")} confidence')
+        self.update_selection_ui()
 
     def update_filmstrip(self):
         if self.filmstrip.isHidden():
             return
         self.filmstrip.clear()
-        for n in range(max(0, self.position - 6), min(len(self.items), self.position + 7)):
+        selected = self.selected_ids()
+        nearby = list(range(max(0, self.position - 6), min(len(self.items), self.position + 7)))
+        self.request_thumbnails(nearby)
+        for n in nearby:
             item = self.items[n]
             row = QListWidgetItem(('> ' if n == self.position else '') + Path(item.path).name)
             row.setData(Qt.ItemDataRole.UserRole, n)
+            row.setToolTip(item.path + ('\nIncluded in pending event' if item.identity in selected else ''))
+            if item.identity in selected:
+                row.setBackground(QBrush(QColor('#173e3a')))
+                row.setForeground(QBrush(QColor('#b8ffdf')))
+            if self.selection and item.identity in self.selection.excluded and not self.event_folder:
+                row.setText('Excluded · ' + Path(item.path).name)
             cached = self.cache.get((item.identity, item.signature, *self.dimensions()))
             thumb_key = (item.identity, item.signature, 200, 130)
             if cached is None:
                 cached = self.cache.get(thumb_key)
             if cached is not None:
                 row.setIcon(QIcon(QPixmap.fromImage(cached)))
-            elif thumb_key not in self.jobs:
-                future = self.executor.submit(self.cache.decode, item, 200, 130)
-                self.jobs[thumb_key] = future
-                def done(job, key=thumb_key):
-                    if job.cancelled():
-                        return
-                    try:
-                        self.decoded.ready.emit(key, job.result(), '')
-                    except Exception as exc:
-                        self.decoded.ready.emit(key, None, str(exc))
-                future.add_done_callback(done)
             self.filmstrip.addItem(row)
+            if n == self.position:
+                self.filmstrip.setCurrentItem(row)
+        if self.filmstrip.currentItem():
+            self.filmstrip.scrollToItem(self.filmstrip.currentItem(), QListWidget.ScrollHint.PositionAtCenter)
 
     def toggle_filmstrip(self):
-        self.filmstrip.setVisible(self.filmstrip.isHidden())
+        self.filmstrip_enabled = not self.filmstrip_enabled
+        if self.mode == 'grid':
+            self.focus_mode()
+        self.filmstrip.setVisible(self.filmstrip_enabled)
         self.update_filmstrip()
         QTimer.singleShot(0, self.display)
+        QTimer.singleShot(0, self.place_chrome)
 
     def fullscreen(self):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
@@ -448,7 +506,9 @@ class Viewer(QMainWindow):
         self.player.pause() if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState else self.player.play()
 
     def escape(self):
-        if not self.filmstrip.isHidden():
+        if self.mode == 'grid':
+            self.focus_mode()
+        elif not self.filmstrip.isHidden():
             self.toggle_filmstrip()
         elif self.zoom:
             self.toggle_zoom()
@@ -456,6 +516,7 @@ class Viewer(QMainWindow):
             self.fullscreen()
 
     def toggle_zoom(self):
+        self.focus_mode()
         self.zoom = not self.zoom
         self.display()
 
@@ -467,19 +528,31 @@ class Viewer(QMainWindow):
             self.save_session()
 
     def mark_start(self):
+        if self.event_folder:
+            self.read_only_feedback()
+            return
         if self.current():
             self.selection = Selection([i.identity for i in self.items], self.current().identity)
             self.update_overlay()
+            self.update_filmstrip()
+            self.reveal_toolbar()
             self.save_session()
 
     def exclude(self):
+        if self.event_folder:
+            self.read_only_feedback()
+            return
         if self.selection and self.current():
             key = self.current().identity
             self.selection.excluded.symmetric_difference_update({key})
             self.update_overlay()
+            self.update_filmstrip()
             self.save_session()
 
     def enable_writes(self):
+        if self.event_folder:
+            self.read_only_feedback()
+            return
         if self.busy or not self.root:
             return
         if not self.read_only:
@@ -490,8 +563,8 @@ class Viewer(QMainWindow):
         self.update_overlay()
 
     def writable(self):
-        if self.read_only:
-            self.show_message('This root is read-only. Ctrl+W opens the explicit root authorization dialog.')
+        if self.read_only or self.event_folder:
+            self.read_only_feedback()
             return False
         return not self.busy
 
@@ -563,15 +636,18 @@ class Viewer(QMainWindow):
             self.picker_item = self.current()
             self.request.emit(('events', None))
 
-    def pick_event(self, folders):
+    def pick_event(self, result):
+        purpose, folders = result
         dialog = QDialog(self)
-        dialog.setWindowTitle('Add current file to existing event')
+        dialog.setWindowTitle('Browse event · always read-only' if purpose == 'browse' else 'Add current file to existing event')
         dialog.resize(650, 450)
         layout = QVBoxLayout(dialog)
         search = QLineEdit()
         search.setPlaceholderText('Search events — recent events first')
         listing = QListWidget()
         listing.addItems(folders)
+        if folders:
+            listing.setCurrentRow(0)
         layout.addWidget(search)
         layout.addWidget(listing)
         def filter_rows(text):
@@ -585,7 +661,54 @@ class Viewer(QMainWindow):
         layout.addWidget(buttons)
         search.setFocus()
         if dialog.exec() == QDialog.DialogCode.Accepted and listing.currentItem():
-            self.confirm_transfer([self.picker_item], Path(listing.currentItem().text()))
+            if purpose == 'browse':
+                self.open_event(listing.currentItem().text())
+            else:
+                self.confirm_transfer([self.picker_item], Path(listing.currentItem().text()))
+
+    def browse_events(self):
+        if self.root and not self.busy:
+            self.request.emit(('events', 'browse'))
+
+    def open_event(self, folder):
+        if self.busy:
+            return
+        if not self.event_folder:
+            self.save_session()
+            self.queue_read_only = self.read_only
+            self.queue_items = self.items
+            self.queue_position = self.current().identity if self.current() else None
+            self.queue_index = self.position
+        self.event_folder = str(Path(folder).absolute())
+        self.read_only = True
+        self.items = []
+        self.position = 0
+        self.next_identity = None
+        self.grid.set_items([], self.timezone)
+        self.request.emit(('browse_event', self.event_folder))
+        self.display()
+        self.reveal_toolbar()
+
+    def return_to_queue(self):
+        if not self.event_folder or self.busy:
+            return
+        self.event_folder = None
+        self.read_only = self.queue_read_only
+        self.request.emit(('browse_event', None))
+        self.items = self.queue_items
+        self.position = next((n for n, i in enumerate(self.items) if i.identity == self.queue_position), min(self.queue_index, max(0, len(self.items) - 1)))
+        self.grid.set_items(self.items, self.timezone)
+        self.grid.set_current(self.position)
+        self.display()
+        self.reveal_toolbar()
+        self.save_session()
+
+    def read_only_feedback(self):
+        self.reveal_toolbar()
+        self.selection_label.setText('READ ONLY · Event browsing never permits changes. Ctrl+U returns to the queue.' if self.event_folder else 'READ ONLY · No files changed. Press Ctrl+W to explicitly authorize this root.')
+        self.badge.setText('READ ONLY · No files changed')
+        self.badge.show()
+        self.place_chrome()
 
     def misc(self):
         if self.current():
@@ -651,7 +774,7 @@ class Viewer(QMainWindow):
         dialog.exec()
 
     def help(self):
-        self.show_message('Left/Right: previous/next • Home/End: first/last\nSpace: video play/pause\nS: mark start • F: inclusive finish • X: exclude/include\nA: existing event • M: year Misc • Delete: recoverable quarantine\nCtrl+Z: verified Undo • Ctrl+W: authorize root for this session\nCtrl+, / Ctrl+.: nondestructive display rotation\nTab: filmstrip • F11: full screen • Esc: leave overlay/full screen\nZ: full-resolution scrollable view • Ctrl+O: choose root\nCtrl+T: timezone • Ctrl+B: RAM budget • Ctrl+R: recovery report\nAlt+F4: exit\n\nRotation changes only the view; original bytes are never rewritten.')
+        super().help()
 
     def closeEvent(self, event):
         if self.busy:
@@ -660,9 +783,11 @@ class Viewer(QMainWindow):
             return
         self.timer.stop()
         self.closing = True
+        QApplication.instance().removeEventFilter(self)
         self.save_session()
         self.player.stop()
         self.executor.shutdown(wait=True, cancel_futures=True)
+        self.thumb_executor.shutdown(wait=True, cancel_futures=True)
         self.stopping.emit()
         self.thread.quit()
         self.thread.wait()

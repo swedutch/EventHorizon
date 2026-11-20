@@ -40,6 +40,18 @@ After a successful transfer the viewer selects the next unorganized item. Event 
 
 ## Keyboard reference
 
+### Coordinated viewing modes
+
+**Focus** keeps the existing fit-to-screen photo/video viewer. Its floating bottom toolbar appears on mouse movement and hides after inactivity; **P** pins it. The menu remains discoverable in the upper-right corner (**F10** opens it by keyboard). A pending event retains a visible selection badge even when the toolbar hides.
+
+**G** switches to a virtualized contact sheet without changing the selected file. Arrow keys navigate spatially; Page Up/Down move by grid pages; Enter opens the highlighted item in Focus. Date separators group the timeline. Blue outlines identify the current item, green cards identify included event members, and VIDEO / ? DATE badges identify videos and timestamps without high confidence. Thumbnail size is configurable under Menu → View and persists across launches.
+
+**Tab** toggles a centered strip of nearby files in Focus. It highlights the current item, included event members, and exclusions. Switching from the grid back to Focus restores the previous filmstrip preference. The toolbar shows the inclusive count, S start filename, and current F endpoint; changed membership is flagged for review.
+
+**Ctrl+E** opens the existing-event picker for browsing, always read-only. Its content is separate from the unorganized timeline. **Ctrl+U** returns to the queue with the prior item and pending selection retained, including unrelated updates received while browsing. Organizing and Undo are blocked in event-browse mode. **A** remains the separate command for assigning a queue item to an event.
+
+**H**, **?**, or **F1** opens the keyboard guide. The same commands are available through the menu. Read-only restrictions display nonmodal feedback and never silently enable writes.
+
 | Key | Action |
 | --- | --- |
 | Left / Right | Previous / next |
@@ -52,6 +64,12 @@ After a successful transfer the viewer selects the next unorganized item. Event 
 | Ctrl+Z | Checksum-verified Undo |
 | Ctrl+, / Ctrl+. | Counterclockwise / clockwise display rotation |
 | Tab | Filmstrip |
+| G / Enter | Toggle contact sheet / open highlighted item in Focus |
+| Up / Down | Spatial row navigation in contact sheet |
+| Page Up / Page Down | Contact sheet page navigation |
+| P | Pin / unpin the floating toolbar |
+| F10 | Open the command menu |
+| Ctrl+E / Ctrl+U | Browse existing event read-only / return to queue |
 | Z | Full-resolution view, with scrollbars |
 | F11 | Full screen / window |
 | Esc | Close overlay, exit zoom, or leave full screen |
@@ -60,7 +78,7 @@ After a successful transfer the viewer selects the next unorganized item. Event 
 | Ctrl+T | Set local camera IANA timezone |
 | Ctrl+B | Set decoded-image RAM budget |
 | Ctrl+R | Inspect actual files for incomplete operations |
-| F1 | Shortcut help |
+| H / ? / F1 | Shortcut help |
 | Alt+F4 | Close; waits for an active organization operation |
 
 Dialog typing is isolated from viewer shortcuts. Rotation is persistent, nondestructive display orientation; it never recompresses JPEGs or rewrites RAW files.

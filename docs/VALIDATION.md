@@ -1,5 +1,15 @@
 # Validation record
 
+## Coordinated interface upgrade
+
+The interface regression suite now includes 41 tests (the original 32 plus nine additional cases). Added checks cover Focus/contact-sheet/filmstrip transitions, identity preservation, spatial navigation, dialog typing isolation, keyboard-accessible help/menu, toolbar pinning and mouse reveal, and explicit read-only event browsing with live updates and queue restoration. The event assignment/final-item/Undo workflow now runs in both Focus and grid modes. A separate grid deletion/Undo test checks selection retention, chronological restoration, and cache preservation.
+
+Cache tests verify that contact-sheet requests are restricted to 200×130 thumbnails, scheduling is bounded, and revisiting cached grid rows does not trigger further decoding. A persistent-thumbnail test fails if the original image is reopened. A 10,000-item grid test verifies viewport virtualization, no per-file QLabel widgets, responsive column changes, date separators, and visibility of the final item.
+
+`scripts/render_interface.py` renders Focus plus filmstrip, contact sheet, keyboard help, and read-only event browsing using a disposable synthetic collection. The resulting PNGs under `test-results/` were visually inspected. This is actual Qt widget rendering, not a design mockup; it remains offscreen validation rather than a manual desktop session.
+
+Run the complete suite with `.\.venv\Scripts\python.exe -m pytest -q -s --junitxml=test-results\pytest-ui.xml`. The transfer engine, catalog, indexer, and image-cache source files are unchanged by this upgrade.
+
 Recorded November 19, 2026 (America/Los_Angeles), on the development Windows machine with project-local Python 3.12.14. Installed versions are in `requirements-lock.txt`. ExifTool 13.64 was installed from its official Windows distribution; FFmpeg is supplied by imageio-ffmpeg.
 
 ## Automated checks

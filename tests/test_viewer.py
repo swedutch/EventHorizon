@@ -1,6 +1,7 @@
 import os
 import time
 import statistics
+import pytest
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PIL import Image
 from PySide6.QtWidgets import QApplication
@@ -85,7 +86,8 @@ def test_bidirectional_cache_latency_and_lru(tmp_path):
     assert cache.bytes <= cache.budget
 
 
-def test_gui_assignment_final_boundary_next_item_and_undo(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode', ['focus', 'grid'])
+def test_gui_assignment_final_boundary_next_item_and_undo(tmp_path, monkeypatch, mode):
     app = QApplication.instance() or QApplication([])
     root = tmp_path / 'only synthetic'
     root.mkdir()
@@ -110,6 +112,8 @@ def test_gui_assignment_final_boundary_next_item_and_undo(tmp_path, monkeypatch)
     timer.start(20)
     try:
         wait(app, lambda: len(window.items) == 8)
+        if mode == 'grid':
+            window.toggle_grid()
         assert window.read_only
         window.enable_writes()
         assert str(root) in confirmations[0]
