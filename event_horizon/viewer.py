@@ -1,0 +1,609 @@
+import concurrent.futures
+import json
+import time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+from PySide6.QtCore import QObject, QThread, Signal, Slot, QTimer, Qt, QSize
+from PySide6.QtGui import QPixmap, QTransform, QShortcut, QKeySequence, QIcon
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel,
+    QFileDialog, QMessageBox, QInputDialog, QDialog, QLineEdit, QListWidget,
+    QDialogButtonBox, QStackedWidget, QListWidgetItem, QTextEdit, QScrollArea)
+from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtCore import QUrl
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
+from .catalog import Catalog
+from .indexer import Indexer
+from .metadata import VIDEO, EVENT, event_name
+from .cache import ImageCache
+from .selection import Selection
+from .transfers import TransferEngine
+
+
+class Worker(QObject):
+    scanned = Signal(str, object)
+    message = Signal(str)
+    finished = Signal(str)
+    events = Signal(object)
+    restored = Signal(object)
+    initialized = Signal(object)
+    previewed = Signal(object)
+    def __init__(self, database):
+        super().__init__()
+        self.database = database
+        self.indexer = None
+        self.catalog = None
+        self.observer = None
+
+    @Slot(object)
+    def command(self, request):
+        try:
+            if self.catalog is None:
+                self.catalog = Catalog(self.database)
+            action, data = request
+            if action == 'initialize':
+                self.initialized.emit({'root': self.catalog.get('last_root'), 'timezone': self.catalog.get('timezone', 'America/Los_Angeles'), 'budget': self.catalog.get('budget', 1024 * 1024 * 1024)})
+            elif action == 'root':
+                if self.observer:
+                    self.observer.stop()
+                    self.observer.join()
+                root, timezone = data
+                self.indexer = Indexer(root, self.catalog, timezone)
+                self.catalog.set('last_root', root)
+                self.restored.emit(self.catalog.get('session:' + root, {}))
+                self.observer = Observer()
+                handler = FileSystemEventHandler()
+                handler.on_any_event = lambda event: setattr(self, 'dirty', True)
+                try:
+                    self.observer.schedule(handler, root, recursive=True)
+                    self.observer.start()
+                except OSError:
+                    self.observer = None
+                report = TransferEngine(root, self.catalog).recovery_report()
+                if report:
+                    self.message.emit('Incomplete transactions — no files were removed automatically.\n\n' + '\n\n'.join(report))
+            elif action == 'scan' and self.indexer:
+                self.scanned.emit(str(self.indexer.root), self.indexer.scan())
+            elif action == 'save':
+                key, value = data
+                self.catalog.set(key, value)
+            elif action == 'events' and self.indexer:
+                recent = self.catalog.get('recent:' + str(self.indexer.root), [])
+                folders = [str(p) for p in self.indexer.root.iterdir() if p.is_dir() and EVENT.match(p.name) and not p.is_junction() and not p.is_symlink()]
+                folders.sort(key=lambda p: (p not in recent, recent.index(p) if p in recent else 999, p))
+                self.events.emit(folders)
+            elif action == 'preview':
+                items, destination, warning, kind, clear_selection = data
+                names = [Path(i.path).name.casefold() for i in items]
+                collisions = [str(Path(destination) / Path(i.path).name) for i in items
+                    if (Path(destination) / Path(i.path).name).exists() or names.count(Path(i.path).name.casefold()) > 1]
+                if collisions:
+                    raise ValueError('Filename collisions: choose another folder or exclude duplicates. Nothing was transferred.\n\n' + '\n'.join(collisions))
+                if Path(destination).exists():
+                    warning += 'Destination folder already exists; these files will be added to it.\n\n'
+                self.previewed.emit((items, destination, warning, kind, clear_selection))
+            elif action == 'transfer':
+                pairs, kind = data
+                TransferEngine(self.indexer.root, self.catalog).transfer(pairs, kind)
+                if kind == 'assignment':
+                    destination = str(Path(pairs[0][1]).parent)
+                    key = 'recent:' + str(self.indexer.root)
+                    self.catalog.set(key, [destination] + [p for p in self.catalog.get(key, []) if p != destination][:19])
+                self.finished.emit(kind)
+            elif action == 'undo':
+                TransferEngine(self.indexer.root, self.catalog).undo()
+                self.finished.emit('undo')
+            elif action == 'recovery' and self.indexer:
+                report = TransferEngine(self.indexer.root, self.catalog).recovery_report()
+                self.message.emit('\n\n'.join(report) or 'No incomplete transactions.')
+        except Exception as exc:
+            self.message.emit(str(exc))
+            self.finished.emit('error')
+
+    @Slot()
+    def stop(self):
+        if self.observer:
+            self.observer.stop()
+            self.observer.join()
+        if self.catalog:
+            self.catalog.close()
+
+
+class Decoded(QObject):
+    ready = Signal(object, object, str)
+
+
+class Viewer(QMainWindow):
+    request = Signal(object)
+    stopping = Signal()
+    def __init__(self, state_dir, root=None):
+        super().__init__()
+        self.setWindowTitle('Event Horizon')
+        self.resize(1280, 800)
+        self.root = ''
+        self.timezone = 'America/Los_Angeles'
+        self.items = []
+        self.position = 0
+        self.selection = None
+        self.read_only = True
+        self.busy = False
+        self.scan_pending = False
+        self.rotation = {}
+        self.saved = {}
+        self.direction = 1
+        self.zoom = False
+        self.latencies = []
+        self.jobs = {}
+        self.closing = False
+        self.cache = ImageCache(Path(state_dir) / 'thumbnails')
+        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+        self.decoded = Decoded()
+        self.decoded.ready.connect(self.image_ready)
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.stack = QStackedWidget()
+        self.image = QLabel('Event Horizon\n\nCtrl+O: choose a media folder\nF1: keyboard shortcuts')
+        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image.setMinimumSize(1, 1)
+        self.canvas = QScrollArea()
+        self.canvas.setWidget(self.image)
+        self.canvas.setWidgetResizable(True)
+        self.canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.video = QVideoWidget()
+        self.stack.addWidget(self.canvas)
+        self.stack.addWidget(self.video)
+        layout.addWidget(self.stack, 1)
+        self.overlay = QLabel('Read-only mode • Ctrl+O open folder • F1 help')
+        self.overlay.setStyleSheet('padding: 12px; color: #cbd5e1; background: #151b25;')
+        layout.addWidget(self.overlay)
+        self.filmstrip = QListWidget()
+        self.filmstrip.setFlow(QListWidget.Flow.LeftToRight)
+        self.filmstrip.setIconSize(QSize(100, 65))
+        self.filmstrip.setMaximumHeight(110)
+        self.filmstrip.hide()
+        self.filmstrip.itemActivated.connect(lambda item: self.navigate(item.data(Qt.ItemDataRole.UserRole) - self.position))
+        layout.addWidget(self.filmstrip)
+        self.setStyleSheet('QMainWindow,QWidget {background:#080b10;color:#e8edf5;} QLineEdit,QListWidget,QTextEdit {background:#202734;} QPushButton {padding:8px;}')
+        self.player = QMediaPlayer()
+        self.audio = QAudioOutput()
+        self.player.setAudioOutput(self.audio)
+        self.player.setVideoOutput(self.video)
+        self.player.errorOccurred.connect(lambda *args: self.overlay.setText('Video playback error: ' + self.player.errorString()))
+        self.thread = QThread()
+        self.worker = Worker(str(Path(state_dir) / 'catalog.sqlite'))
+        self.worker.moveToThread(self.thread)
+        self.request.connect(self.worker.command)
+        self.stopping.connect(self.worker.stop, Qt.ConnectionType.BlockingQueuedConnection)
+        self.worker.scanned.connect(self.accept_scan)
+        self.worker.message.connect(self.show_message)
+        self.worker.finished.connect(self.operation_finished)
+        self.worker.events.connect(self.pick_event)
+        self.worker.restored.connect(self.restore_session)
+        self.worker.initialized.connect(lambda settings: self.initialize(settings, root))
+        self.worker.previewed.connect(self.show_transfer_preview)
+        self.thread.start()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.scan)
+        self.timer.start(1500)
+        actions = {'Right': lambda: self.navigate(1), 'Left': lambda: self.navigate(-1),
+            'Home': lambda: self.navigate(-len(self.items)), 'End': lambda: self.navigate(len(self.items)),
+            'Space': self.play_pause, 'Tab': self.toggle_filmstrip, 'F11': self.fullscreen,
+            'Ctrl+O': self.open_root, 'F1': self.help, 'Esc': self.escape,
+            'S': self.mark_start, 'F': self.finish_event, 'X': self.exclude,
+            'A': self.add_existing, 'M': self.misc, 'Delete': self.delete,
+            'Ctrl+Z': self.undo, 'Ctrl+,': lambda: self.rotate(-90), 'Ctrl+.': lambda: self.rotate(90),
+            'Ctrl+W': self.enable_writes, 'Ctrl+R': lambda: self.request.emit(('recovery', None)),
+            'Z': self.toggle_zoom, 'Ctrl+T': self.set_timezone, 'Ctrl+B': self.set_budget}
+        self.shortcuts = []
+        for key, action in actions.items():
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(lambda fn=action: fn() if QApplication.activeModalWidget() is None else None)
+            self.shortcuts.append(shortcut)
+        self.request.emit(('initialize', None))
+
+    def initialize(self, settings, requested_root):
+        self.timezone = settings['timezone']
+        self.cache.budget = settings['budget']
+        root = requested_root or settings['root']
+        if root:
+            self.set_root(root)
+
+    def current(self):
+        return self.items[self.position] if self.items else None
+
+    def set_root(self, root):
+        if self.busy:
+            return
+        self.save_session()
+        self.player.stop()
+        self.root = str(Path(root).absolute())
+        self.read_only = True
+        self.items = []
+        self.selection = None
+        self.saved = {}
+        self.position = 0
+        self.scan_pending = False
+        self.request.emit(('root', (self.root, self.timezone)))
+        self.image.setText('Indexing… New roots always open read-only.')
+        self.stack.setCurrentWidget(self.canvas)
+        self.scan()
+
+    def open_root(self):
+        if self.busy:
+            return
+        root = QFileDialog.getExistingDirectory(self, 'Choose media root', self.root)
+        if root:
+            self.set_root(root)
+
+    def scan(self):
+        if self.root and not self.scan_pending and not self.busy:
+            self.scan_pending = True
+            self.request.emit(('scan', None))
+
+    def accept_scan(self, root, items):
+        if self.closing or root != self.root:
+            return
+        self.scan_pending = False
+        current = self.current()
+        identity = getattr(self, 'next_identity', None) or (current.identity if current else self.saved.get('position'))
+        self.next_identity = None
+        old = [(i.identity, i.path, i.signature) for i in self.items]
+        new = [(i.identity, i.path, i.signature) for i in items]
+        if old == new:
+            return
+        self.items = items
+        self.position = next((n for n, i in enumerate(items) if i.identity == identity), min(self.position, max(0, len(items) - 1)))
+        if not current or not self.current() or (current.identity, current.signature, current.path) != (self.current().identity, self.current().signature, self.current().path):
+            self.display()
+        else:
+            self.update_overlay()
+        self.update_filmstrip()
+
+    def restore_session(self, value):
+        self.saved = value
+        self.rotation = value.get('rotation', {})
+        pending = value.get('selection')
+        if pending:
+            self.selection = Selection(pending['snapshot'], pending['start'], set(pending['excluded']))
+
+    def save_session(self):
+        if self.root:
+            item = self.current()
+            selected = {'snapshot': self.selection.snapshot, 'start': self.selection.start, 'excluded': list(self.selection.excluded)} if self.selection else None
+            self.request.emit(('save', ('session:' + self.root, {'position': item.identity if item else None, 'selection': selected, 'rotation': self.rotation})))
+
+    def navigate(self, amount):
+        if not self.items or self.busy:
+            return
+        self.direction = 1 if amount >= 0 else -1
+        self.position = max(0, min(len(self.items) - 1, self.position + amount))
+        self.display()
+        self.save_session()
+
+    def display(self):
+        self.started = time.perf_counter()
+        self.player.stop()
+        item = self.current()
+        if not item:
+            self.stack.setCurrentWidget(self.canvas)
+            self.image.setText('No unorganized media. Waiting for stable files…\nCtrl+O: choose another folder')
+            self.update_overlay()
+            return
+        self.update_overlay()
+        self.stack.setCurrentWidget(self.canvas)
+        self.image.setText('Loading…')
+        if Path(item.path).suffix.lower() in VIDEO:
+            self.stack.setCurrentWidget(self.video)
+            self.player.setSource(QUrl.fromLocalFile(item.path))
+            self.player.play()
+        self.schedule_images()
+        self.update_filmstrip()
+
+    def dimensions(self):
+        return (65535, 65535) if self.zoom else (max(1, self.stack.width()), max(1, self.stack.height()))
+
+    def schedule_images(self):
+        width, height = self.dimensions()
+        indexes = [self.position] if self.zoom else [self.position] + [self.position + self.direction * n for n in range(1, 7)] + [self.position - self.direction * n for n in range(1, 4)]
+        wanted = {(self.items[n].identity, self.items[n].signature, width, height) for n in indexes if 0 <= n < len(self.items)}
+        for key, job in list(self.jobs.items()):
+            if key not in wanted and job.cancel():
+                self.jobs.pop(key, None)
+        for n in indexes:
+            if not 0 <= n < len(self.items):
+                continue
+            item = self.items[n]
+            key = (item.identity, item.signature, width, height)
+            cached = self.cache.get(key)
+            if cached is not None:
+                if n == self.position:
+                    self.image_ready(key, cached, '')
+                continue
+            if key in self.jobs:
+                continue
+            future = self.executor.submit(self.cache.decode, item, width, height)
+            self.jobs[key] = future
+            def done(job, k=key):
+                if job.cancelled():
+                    return
+                try:
+                    self.decoded.ready.emit(k, job.result(), '')
+                except Exception as exc:
+                    self.decoded.ready.emit(k, None, str(exc))
+            future.add_done_callback(done)
+
+    def image_ready(self, key, image, error):
+        if self.closing:
+            return
+        self.jobs.pop(key, None)
+        item = self.current()
+        if not item or key != (item.identity, item.signature, *self.dimensions()):
+            return
+        if Path(item.path).suffix.lower() in VIDEO:
+            return
+        if error or image is None or image.isNull():
+            self.image.setText('Preview unavailable\n' + item.path + '\n' + error + '\nInstall ExifTool for embedded RAW previews; HEIC needs a decoder.')
+            return
+        pixmap = QPixmap.fromImage(image).transformed(QTransform().rotate(self.rotation.get(item.identity, 0)), Qt.TransformationMode.SmoothTransformation)
+        if not self.zoom:
+            self.image.setMinimumSize(1, 1)
+            self.image.setMaximumSize(16777215, 16777215)
+            self.canvas.setWidgetResizable(True)
+            pixmap = pixmap.scaled(self.stack.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        else:
+            self.canvas.setWidgetResizable(False)
+            self.image.setFixedSize(pixmap.size())
+        self.image.setPixmap(pixmap)
+        self.latencies.append((time.perf_counter() - self.started) * 1000)
+
+    def update_overlay(self):
+        item = self.current()
+        mode = 'READ ONLY' if self.read_only else 'ORGANIZING ENABLED'
+        if not item:
+            self.overlay.setText(f'{mode} • {self.root} • Ctrl+O open • F1 help')
+            return
+        date = datetime.fromtimestamp(item.stamp, ZoneInfo(self.timezone)).strftime('%Y-%m-%d %H:%M:%S %Z')
+        selected = ''
+        if self.selection:
+            selected = ' • S marked; F inclusive; X exclude'
+            if item.identity in self.selection.excluded:
+                selected += ' • EXCLUDED'
+            if self.selection.changed(self.items):
+                selected += ' • TIMELINE CHANGED: review required'
+        self.overlay.setText(f'{mode} • {Path(item.path).name} • {date} • {self.position + 1}/{len(self.items)} • {item.metadata.get("confidence", "")} confidence{selected}')
+
+    def update_filmstrip(self):
+        if self.filmstrip.isHidden():
+            return
+        self.filmstrip.clear()
+        for n in range(max(0, self.position - 6), min(len(self.items), self.position + 7)):
+            item = self.items[n]
+            row = QListWidgetItem(('▶ ' if n == self.position else '') + Path(item.path).name)
+            row.setData(Qt.ItemDataRole.UserRole, n)
+            cached = self.cache.get((item.identity, item.signature, *self.dimensions()))
+            if cached is not None:
+                row.setIcon(QIcon(QPixmap.fromImage(cached)))
+            self.filmstrip.addItem(row)
+
+    def toggle_filmstrip(self):
+        self.filmstrip.setVisible(self.filmstrip.isHidden())
+        self.update_filmstrip()
+        QTimer.singleShot(0, self.display)
+
+    def fullscreen(self):
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
+        QTimer.singleShot(0, self.display)
+
+    def play_pause(self):
+        self.player.pause() if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState else self.player.play()
+
+    def escape(self):
+        if not self.filmstrip.isHidden():
+            self.toggle_filmstrip()
+        elif self.zoom:
+            self.toggle_zoom()
+        elif self.isFullScreen():
+            self.fullscreen()
+
+    def toggle_zoom(self):
+        self.zoom = not self.zoom
+        self.display()
+
+    def rotate(self, angle):
+        if self.current():
+            key = self.current().identity
+            self.rotation[key] = (self.rotation.get(key, 0) + angle) % 360
+            self.display()
+            self.save_session()
+
+    def mark_start(self):
+        if self.current():
+            self.selection = Selection([i.identity for i in self.items], self.current().identity)
+            self.update_overlay()
+            self.save_session()
+
+    def exclude(self):
+        if self.selection and self.current():
+            key = self.current().identity
+            self.selection.excluded.symmetric_difference_update({key})
+            self.update_overlay()
+            self.save_session()
+
+    def enable_writes(self):
+        if self.busy or not self.root:
+            return
+        if not self.read_only:
+            self.read_only = True
+        elif QMessageBox.question(self, 'Enable organizing for this root?',
+                f'{self.root}\n\nEnable verified copy-and-remove assignments and recoverable deletion for this session?') == QMessageBox.StandardButton.Yes:
+            self.read_only = False
+        self.update_overlay()
+
+    def writable(self):
+        if self.read_only:
+            self.show_message('This root is read-only. Ctrl+W opens the explicit root authorization dialog.')
+            return False
+        return not self.busy
+
+    def finish_event(self):
+        if not self.current() or not self.selection or not self.writable():
+            return
+        try:
+            ids = self.selection.members(self.current().identity)
+        except ValueError:
+            self.show_message('Current item was not in the original selection snapshot. Mark a new start to include new files.')
+            return
+        chosen = [i for i in self.items if i.identity in set(ids)]
+        if not chosen:
+            return
+        description, ok = QInputDialog.getText(self, 'Finish event (inclusive)', 'Event description:')
+        if not ok:
+            return
+        try:
+            folder = event_name(chosen[0].stamp, chosen[-1].stamp, description, self.timezone)
+        except ValueError as exc:
+            self.show_message(str(exc))
+            return
+        changed = self.selection.changed(self.items)
+        detail = ('TIMELINE CHANGED. Original snapshot membership is retained; missing files are omitted. New files are excluded.\nReview this revised list carefully.\n\n' if changed else '')
+        self.confirm_transfer(chosen, Path(self.root) / folder, detail, clear_selection=True)
+
+    def confirm_transfer(self, items, destination, warning='', kind='assignment', clear_selection=False):
+        if not items or not self.writable():
+            return
+        self.request.emit(('preview', (items, destination, warning, kind, clear_selection)))
+
+    def show_transfer_preview(self, preview_data):
+        items, destination, warning, kind, clear_selection = preview_data
+        if not self.writable():
+            return
+        snapshot = [(i.identity, i.signature, i.path) for i in self.items]
+        pairs = [(i.path, str(destination / Path(i.path).name)) for i in items]
+        text = f'{warning}Destination: {destination}\nFiles: {len(items)} • Bytes: {sum(i.size for i in items):,}\nFirst: {datetime.fromtimestamp(min(i.stamp for i in items), ZoneInfo(self.timezone))}\nLast: {datetime.fromtimestamp(max(i.stamp for i in items), ZoneInfo(self.timezone))}\n\nAll copies must verify before any source is removed. Existing filenames cause a safe refusal.\n\n' + '\n'.join(i.path for i in items)
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Review verified transfer')
+        dialog.resize(780, 530)
+        layout = QVBoxLayout(dialog)
+        preview = QTextEdit()
+        preview.setReadOnly(True)
+        preview.setPlainText(text)
+        layout.addWidget(preview)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        # Reconciliation may have changed while the dialog was open. Reject stale previews.
+        available = {i.identity: (i.path, i.signature) for i in self.items}
+        if snapshot != [(i.identity, i.signature, i.path) for i in self.items] or any(available.get(i.identity) != (i.path, i.signature) for i in items):
+            self.show_message('Files changed during confirmation. Review the selection again.')
+            return
+        self.clear_after = clear_selection
+        selected_ids = {i.identity for i in items}
+        self.next_identity = next((i.identity for i in self.items[self.position + 1:] if i.identity not in selected_ids), None)
+        self.busy = True
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.overlay.setText('Verifying transfer… Originals are preserved until every destination verifies.')
+        self.request.emit(('transfer', (pairs, kind)))
+
+    def add_existing(self):
+        if self.current() and self.writable():
+            self.picker_item = self.current()
+            self.request.emit(('events', None))
+
+    def pick_event(self, folders):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Add current file to existing event')
+        dialog.resize(650, 450)
+        layout = QVBoxLayout(dialog)
+        search = QLineEdit()
+        search.setPlaceholderText('Search events — recent events first')
+        listing = QListWidget()
+        listing.addItems(folders)
+        layout.addWidget(search)
+        layout.addWidget(listing)
+        def filter_rows(text):
+            for n in range(listing.count()):
+                listing.item(n).setHidden(text.casefold() not in listing.item(n).text().casefold())
+        search.textChanged.connect(filter_rows)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        listing.itemActivated.connect(dialog.accept)
+        layout.addWidget(buttons)
+        search.setFocus()
+        if dialog.exec() == QDialog.DialogCode.Accepted and listing.currentItem():
+            self.confirm_transfer([self.picker_item], Path(listing.currentItem().text()))
+
+    def misc(self):
+        if self.current():
+            year = datetime.fromtimestamp(self.current().stamp, ZoneInfo(self.timezone)).year
+            self.confirm_transfer([self.current()], Path(self.root) / f'{year} Misc')
+
+    def delete(self):
+        if self.current():
+            import uuid
+            self.confirm_transfer([self.current()], Path(self.root) / '.event-horizon-trash' / uuid.uuid4().hex,
+                'Recoverable deletion: retained in application quarantine until you manually remove it. Ctrl+Z restores it.\n', 'delete')
+
+    def undo(self):
+        if self.writable():
+            self.busy = True
+            self.player.stop()
+            self.player.setSource(QUrl())
+            self.request.emit(('undo', None))
+
+    def operation_finished(self, kind):
+        self.busy = False
+        if kind == 'error':
+            self.next_identity = None
+        if kind != 'error' and getattr(self, 'clear_after', False):
+            self.selection = None
+        self.clear_after = False
+        self.save_session()
+        self.scan()
+
+    def set_timezone(self):
+        value, ok = QInputDialog.getText(self, 'Camera timezone', 'IANA timezone (applies to new metadata):', text=self.timezone)
+        if ok:
+            try:
+                ZoneInfo(value)
+                self.timezone = value
+                self.request.emit(('save', ('timezone', value)))
+                if self.root:
+                    self.set_root(self.root)
+            except Exception as exc:
+                self.show_message(str(exc))
+
+    def set_budget(self):
+        value, ok = QInputDialog.getInt(self, 'Decoded image cache', 'RAM budget (MiB):', self.cache.budget // 1048576, 64, 8192)
+        if ok:
+            self.cache.budget = value * 1048576
+            self.request.emit(('save', ('budget', self.cache.budget)))
+
+    def show_message(self, text):
+        QMessageBox.information(self, 'Event Horizon', text)
+
+    def help(self):
+        self.show_message('Left/Right: previous/next • Home/End: first/last\nSpace: video play/pause\nS: mark start • F: inclusive finish • X: exclude/include\nA: existing event • M: year Misc • Delete: recoverable quarantine\nCtrl+Z: verified Undo • Ctrl+W: authorize root for this session\nCtrl+, / Ctrl+.: nondestructive display rotation\nTab: filmstrip • F11: full screen • Esc: leave overlay/full screen\nZ: full-resolution scrollable view • Ctrl+O: choose root\nCtrl+T: timezone • Ctrl+B: RAM budget • Ctrl+R: recovery report\nAlt+F4: exit\n\nRotation changes only the view; original bytes are never rewritten.')
+
+    def closeEvent(self, event):
+        if self.busy:
+            self.show_message('Wait for the current verified operation before closing.')
+            event.ignore()
+            return
+        self.timer.stop()
+        self.closing = True
+        self.save_session()
+        self.player.stop()
+        self.executor.shutdown(wait=True, cancel_futures=True)
+        self.stopping.emit()
+        self.thread.quit()
+        self.thread.wait()
+        event.accept()
