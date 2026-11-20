@@ -193,7 +193,7 @@ class ViewerChrome:
             self.focus_mode()
             return
         self.mode = 'grid'
-        self.player.pause()
+        self.player.stop()
         self.filmstrip.hide()
         for key, job in list(self.jobs.items()):
             if job.cancel():

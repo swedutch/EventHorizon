@@ -1,5 +1,7 @@
 # Known limitations
 
+- Video playback previews are capped at 1920×1080 and 30 fps for bounded memory and reliable navigation. FFmpeg decodes video in a disposable process; Qt supplies audio. Very demanding or unsupported files can fail safely or play below real time rather than freezing the viewer. Source resolution, frame rate, and bytes are never rewritten.
+
 - This is an initial Windows release, tested with synthetic data. H.264 playback, JPEG/PNG and HEIC decoding are exercised; every physical camera, RAW preview variant, HDR video codec, and color profile is not. Unsupported media has a visible explanation and remains assignable without rewriting its bytes.
 - RAW display uses embedded PreviewImage/JpgFromRaw/ThumbnailImage, not a RAW development pipeline. Embedded previews may be smaller than full sensor resolution.
 - QuickTime timestamps can violate their nominal UTC convention. Metadata confidence and the recorded source/assumption are available; the app does not yet offer a per-camera timestamp-offset editor or a contradiction-resolution UI. Original metadata is preserved.

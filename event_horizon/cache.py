@@ -58,7 +58,7 @@ class ImageCache:
             exe = ffmpeg()
             if not exe:
                 return QImage()
-            source = io.BytesIO(subprocess.check_output([exe, '-v', 'error', '-i', str(path),
+            source = io.BytesIO(subprocess.check_output([exe, '-v', 'error', '-threads', '2', '-filter_threads', '1', '-i', str(path),
                 '-frames:v', '1', '-vf', f'scale={width}:{height}:force_original_aspect_ratio=decrease',
                 '-f', 'image2pipe', '-vcodec', 'mjpeg', '-'], timeout=25,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)))

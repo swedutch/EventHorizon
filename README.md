@@ -83,6 +83,10 @@ After a successful transfer the viewer selects the next unorganized item. Event 
 
 Dialog typing is isolated from viewer shortcuts. Rotation is persistent, nondestructive display orientation; it never recompresses JPEGs or rewrites RAW files.
 
+Video playback runs in a separate, memory-limited helper using FFmpeg for frames and Qt for audio. Navigating away terminates that helper without waiting on codec teardown in the UI. Video previews are capped at 1920×1080 and 30 fps; original files are unchanged. Space pauses/resumes or restarts a finished clip. If decoding fails or stalls, the viewer stays usable and offers Space to retry.
+
+Local diagnostic logs are written under `%LOCALAPPDATA%\EventHorizon\logs` (or `--state-dir`'s `logs` folder). They include bounded application logs and Python thread stacks on a long UI stall; no media frames are stored or uploaded. A read-only, muted probe is available as `python scripts/probe_video.py "path-to-video"` for troubleshooting.
+
 ## Safety and recovery
 
 Assignments copy to unique destination temporary files, flush, independently hash-read each copy, and verify the **entire batch** before source cleanup. Publication cannot overwrite an existing name. Source and destination locks protect verified bytes through cleanup. SQLite records explicit transaction states and per-file cleanup progress.

@@ -1,5 +1,17 @@
 # Validation record
 
+## Video hang fix
+
+The regression suite now has 48 tests. The reported photo → S → video → S → Left sequence is exercised with generated H.264 and 3840×2160/60-fps HEVC media, including repeated rapid entry/exit. Tests verify that S and filmstrip layout changes do not restart the video helper, navigation remains responsive, selection survives, and full-size video-poster decodes are not scheduled. Additional tests inject a hung process, a crashing process, and malformed output; validate stale-frame rejection; and exercise pause/resume, replay, and file-handle release before a transfer can begin.
+
+Windows recorded AppHangB1 and a contemporaneous memory-pressure warning for the reported session. That does not identify the original native stack. A read-only, muted probe of the reported 4K/60 HEVC clip reproduced a failure in a QtMultimedia helper (exit status 0xC00000FD); software Qt playback was also too slow. The final implementation uses an FFmpeg frame-decoding helper with Qt audio instead of running QMediaPlayer video in the viewer.
+
+The same clip then delivered 241 displayed frames in an eight-second probe at 1920×1080, with a 0.17 ms stop call, a maximum observed parent heartbeat gap of 43.59 ms, and a helper-job peak commit of 401,133,568 bytes (about 383 MiB). No playback errors occurred, the helper released its file handles, and the file's size/mtime remained unchanged. No original media was moved, rewritten, deleted, or used for destructive tests. These measurements are specific to this machine and clip; they do not prove that every codec or device will play at real time.
+
+A subsequent probe played the entire approximately 20-second clip: 603 frames were displayed, no decoding errors occurred, stop returned in 0.27 ms, and helper peak commit was 401,788,928 bytes. The source size/mtime again remained unchanged. This run overlapped regression tests; the maximum parent heartbeat gap was 60.58 ms.
+
+Run the full suite with `.\.venv\Scripts\python.exe -m pytest -q --junitxml=test-results\pytest-video.xml`. `scripts/probe_video.py` is an explicit read-only diagnostic for a supplied path; it mutes audio and saves no media frames. GUI diagnostics are local under the state directory's `logs` subfolder.
+
 ## Coordinated interface upgrade
 
 The interface regression suite now includes 41 tests (the original 32 plus nine additional cases). Added checks cover Focus/contact-sheet/filmstrip transitions, identity preservation, spatial navigation, dialog typing isolation, keyboard-accessible help/menu, toolbar pinning and mouse reveal, and explicit read-only event browsing with live updates and queue restoration. The event assignment/final-item/Undo workflow now runs in both Focus and grid modes. A separate grid deletion/Undo test checks selection retention, chronological restoration, and cache preservation.

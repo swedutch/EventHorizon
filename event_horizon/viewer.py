@@ -9,8 +9,7 @@ from PySide6.QtGui import QPixmap, QTransform, QShortcut, QKeySequence, QIcon, Q
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel,
     QFileDialog, QMessageBox, QInputDialog, QDialog, QLineEdit, QListWidget,
     QDialogButtonBox, QStackedWidget, QListWidgetItem, QTextEdit, QScrollArea)
-from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
-from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtCore import QUrl
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -21,6 +20,7 @@ from .cache import ImageCache
 from .selection import Selection
 from .transfers import TransferEngine
 from .chrome import ViewerChrome
+from .video import VideoPlayer, VideoSurface
 
 
 class Worker(QObject):
@@ -187,7 +187,7 @@ class Viewer(ViewerChrome, QMainWindow):
         self.canvas.setWidget(self.image)
         self.canvas.setWidgetResizable(True)
         self.canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.video = QVideoWidget()
+        self.video = VideoSurface()
         self.stack.addWidget(self.canvas)
         self.stack.addWidget(self.video)
         layout.addWidget(self.stack, 1)
@@ -205,11 +205,9 @@ class Viewer(ViewerChrome, QMainWindow):
         self.filmstrip.itemActivated.connect(lambda item: self.navigate(item.data(Qt.ItemDataRole.UserRole) - self.position))
         self.filmstrip.itemClicked.connect(lambda item: self.navigate(item.data(Qt.ItemDataRole.UserRole) - self.position))
         layout.addWidget(self.filmstrip)
-        self.player = QMediaPlayer()
-        self.audio = QAudioOutput()
-        self.player.setAudioOutput(self.audio)
+        self.player = VideoPlayer(self)
         self.player.setVideoOutput(self.video)
-        self.player.errorOccurred.connect(lambda *args: self.overlay.setText('Video playback error: ' + self.player.errorString()))
+        self.player.errorOccurred.connect(self.video_error)
         self.thread = QThread()
         self.worker = Worker(str(Path(state_dir) / 'catalog.sqlite'))
         self.worker.moveToThread(self.thread)
@@ -353,26 +351,33 @@ class Viewer(ViewerChrome, QMainWindow):
 
     def display(self):
         self.started = time.perf_counter()
-        self.player.stop()
         item = self.current()
         if self.mode == 'grid':
+            self.player.stop()
             self.stack.setCurrentWidget(self.grid)
             self.grid.set_current(self.position)
             self.grid.refresh_visible()
             self.update_overlay()
             return
         if not item:
+            self.player.stop()
             self.stack.setCurrentWidget(self.canvas)
             self.image.setText('No unorganized media. Waiting for stable files…\nCtrl+O: choose another folder')
             self.update_overlay()
             return
+        is_video = Path(item.path).suffix.lower() in VIDEO
+        # Switch the view immediately; native codec teardown never runs in this process.
+        if not is_video:
+            self.player.stop()
         self.update_overlay()
         self.stack.setCurrentWidget(self.canvas)
         self.image.setText('Loading…')
-        if Path(item.path).suffix.lower() in VIDEO:
+        if is_video:
             self.stack.setCurrentWidget(self.video)
-            self.player.setSource(QUrl.fromLocalFile(item.path))
-            self.player.play()
+            source = QUrl.fromLocalFile(item.path)
+            if self.player.source() != source or self.player.process is None:
+                self.player.setSource(source)
+                self.player.play()
         self.schedule_images()
         self.update_filmstrip()
 
@@ -390,6 +395,10 @@ class Viewer(ViewerChrome, QMainWindow):
             if not 0 <= n < len(self.items):
                 continue
             item = self.items[n]
+            # Video playback owns its frames. Prefetching full-size video posters
+            # duplicates HEVC decoders and can exhaust memory on 4K/60 collections.
+            if Path(item.path).suffix.lower() in VIDEO:
+                continue
             key = (item.identity, item.signature, width, height)
             cached = self.cache.get(key)
             if cached is not None:
@@ -503,7 +512,14 @@ class Viewer(ViewerChrome, QMainWindow):
         QTimer.singleShot(0, self.display)
 
     def play_pause(self):
+        if not self.current() or Path(self.current().path).suffix.lower() not in VIDEO or self.mode == 'grid':
+            return
         self.player.pause() if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState else self.player.play()
+
+    def video_error(self, message):
+        if self.current() and Path(self.current().path).suffix.lower() in VIDEO and self.mode == 'focus':
+            self.overlay.setText('Video playback error: ' + message)
+            self.reveal_toolbar()
 
     def escape(self):
         if self.mode == 'grid':
@@ -626,10 +642,8 @@ class Viewer(ViewerChrome, QMainWindow):
         selected_ids = {i.identity for i in items}
         self.next_identity = next((i.identity for i in self.items[self.position + 1:] if i.identity not in selected_ids), None)
         self.busy = True
-        self.player.stop()
-        self.player.setSource(QUrl())
         self.overlay.setText('Verifying transfer… Originals are preserved until every destination verifies.')
-        self.request.emit(('transfer', (pairs, kind)))
+        self.release_video_then(lambda: self.request.emit(('transfer', (pairs, kind))))
 
     def add_existing(self):
         if self.current() and self.writable():
@@ -724,9 +738,16 @@ class Viewer(ViewerChrome, QMainWindow):
     def undo(self):
         if self.writable():
             self.busy = True
-            self.player.stop()
-            self.player.setSource(QUrl())
-            self.request.emit(('undo', None))
+            self.release_video_then(lambda: self.request.emit(('undo', None)))
+
+    def release_video_then(self, callback):
+        self.player.stop()
+        self.player.setSource(QUrl())
+        def failure():
+            self.busy = False
+            self.overlay.setText('Video is still releasing its file. Nothing was transferred; retry shortly.')
+            self.reveal_toolbar()
+        self.player.when_stopped(callback, failure)
 
     def operation_finished(self, kind):
         self.busy = False
@@ -785,7 +806,7 @@ class Viewer(ViewerChrome, QMainWindow):
         self.closing = True
         QApplication.instance().removeEventFilter(self)
         self.save_session()
-        self.player.stop()
+        self.player.close()
         self.executor.shutdown(wait=True, cancel_futures=True)
         self.thumb_executor.shutdown(wait=True, cancel_futures=True)
         self.stopping.emit()
