@@ -1,10 +1,11 @@
 import concurrent.futures
+from collections import Counter
 import json
 import time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from PySide6.QtCore import QObject, QThread, Signal, Slot, QTimer, Qt, QSize
+from PySide6.QtCore import QObject, QThread, Signal, Slot, QTimer, Qt, QSize, QPoint
 from PySide6.QtGui import QPixmap, QTransform, QShortcut, QKeySequence, QIcon, QColor, QBrush
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel,
     QFileDialog, QMessageBox, QInputDialog, QDialog, QLineEdit, QListWidget,
@@ -21,6 +22,29 @@ from .selection import Selection
 from .transfers import TransferEngine
 from .chrome import ViewerChrome
 from .video import VideoPlayer, VideoSurface
+from .filmstrip import Filmstrip
+
+
+class PreviewWorker(QObject):
+    ready = Signal(object)
+    failed = Signal(str)
+
+    @Slot(object)
+    def prepare(self, data):
+        # Independent of metadata scans; this never hashes, copies or removes files.
+        try:
+            items, destination, warning, kind, clear_selection = data
+            names = Counter(Path(i.path).name.casefold() for i in items)
+            collisions = [str(destination / Path(i.path).name) for i in items
+                          if (destination / Path(i.path).name).exists()
+                          or names[Path(i.path).name.casefold()] > 1]
+            if collisions:
+                raise ValueError('Filename collisions: choose another folder or exclude duplicates. Nothing was transferred.\n\n' + '\n'.join(collisions))
+            if destination.exists():
+                warning += 'Destination folder already exists; these files will be added to it.\n\n'
+            self.ready.emit((items, destination, warning, kind, clear_selection))
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class Worker(QObject):
@@ -30,9 +54,9 @@ class Worker(QObject):
     events = Signal(object)
     restored = Signal(object)
     initialized = Signal(object)
-    previewed = Signal(object)
     progress = Signal(str, object)
     event_scanned = Signal(str, object)
+    operation_status = Signal(str)
     def __init__(self, database):
         super().__init__()
         self.database = database
@@ -51,13 +75,13 @@ class Worker(QObject):
                 self.catalog = Catalog(self.database)
             action, data = request
             if action == 'initialize':
-                self.initialized.emit({'root': self.catalog.get('last_root'), 'timezone': self.catalog.get('timezone', 'America/Los_Angeles'), 'budget': self.catalog.get('budget', 1024 * 1024 * 1024), 'thumbnail_size': self.catalog.get('thumbnail_size', 200), 'toolbar_pinned': self.catalog.get('toolbar_pinned', False)})
+                self.initialized.emit({'root': self.catalog.get('last_root'), 'timezone': self.catalog.get('timezone', 'America/Los_Angeles'), 'budget': self.catalog.get('budget', 1024 * 1024 * 1024), 'thumbnail_size': self.catalog.get('thumbnail_size', 200), 'toolbar_pinned': self.catalog.get('toolbar_pinned', False), 'include_subfolders': self.catalog.get('include_subfolders', True)})
             elif action == 'root':
                 if self.observer:
                     self.observer.stop()
                     self.observer.join()
                 root, timezone = data
-                self.indexer = Indexer(root, self.catalog, timezone)
+                self.indexer = Indexer(root, self.catalog, timezone, self.catalog.get('include_subfolders', True))
                 self.event_indexer = None
                 self.last_items = []
                 self.dirty = True
@@ -91,8 +115,15 @@ class Worker(QObject):
                     folder = Path(data)
                     if folder.parent.resolve() != self.indexer.root or not EVENT.match(folder.name) or folder.is_symlink() or folder.is_junction() or not folder.is_dir():
                         raise ValueError('Choose an event folder directly under the selected root.')
-                    self.event_indexer = Indexer(folder, self.catalog, self.indexer.timezone)
+                    self.event_indexer = Indexer(folder, self.catalog, self.indexer.timezone, self.indexer.include_subfolders)
                     self.event_scanned.emit(str(self.event_indexer.root), self.event_indexer.scan())
+            elif action == 'scope':
+                self.catalog.set('include_subfolders', data)
+                if self.indexer:
+                    self.indexer.include_subfolders = data
+                    self.dirty = True
+                if self.event_indexer:
+                    self.event_indexer.include_subfolders = data
             elif action == 'save':
                 key, value = data
                 self.catalog.set(key, value)
@@ -101,21 +132,11 @@ class Worker(QObject):
                 folders = [str(p) for p in self.indexer.root.iterdir() if p.is_dir() and EVENT.match(p.name) and not p.is_junction() and not p.is_symlink()]
                 folders.sort(key=lambda p: (p not in recent, recent.index(p) if p in recent else 999, p))
                 self.events.emit((data, folders))
-            elif action == 'preview':
-                items, destination, warning, kind, clear_selection = data
-                names = [Path(i.path).name.casefold() for i in items]
-                collisions = [str(Path(destination) / Path(i.path).name) for i in items
-                    if (Path(destination) / Path(i.path).name).exists() or names.count(Path(i.path).name.casefold()) > 1]
-                if collisions:
-                    raise ValueError('Filename collisions: choose another folder or exclude duplicates. Nothing was transferred.\n\n' + '\n'.join(collisions))
-                if Path(destination).exists():
-                    warning += 'Destination folder already exists; these files will be added to it.\n\n'
-                self.previewed.emit((items, destination, warning, kind, clear_selection))
             elif action == 'transfer':
                 if self.event_indexer:
                     raise ValueError('Event browsing is always read-only. Return to the queue to organize.')
                 pairs, kind = data
-                TransferEngine(self.indexer.root, self.catalog).transfer(pairs, kind)
+                TransferEngine(self.indexer.root, self.catalog, progress=self.operation_status.emit).transfer(pairs, kind)
                 self.dirty = True
                 if kind == 'assignment':
                     destination = str(Path(pairs[0][1]).parent)
@@ -125,7 +146,7 @@ class Worker(QObject):
             elif action == 'undo':
                 if self.event_indexer:
                     raise ValueError('Event browsing is always read-only. Return to the queue to undo.')
-                TransferEngine(self.indexer.root, self.catalog).undo()
+                TransferEngine(self.indexer.root, self.catalog, progress=self.operation_status.emit).undo()
                 self.dirty = True
                 self.finished.emit('undo')
             elif action == 'recovery' and self.indexer:
@@ -150,6 +171,7 @@ class Decoded(QObject):
 
 class Viewer(ViewerChrome, QMainWindow):
     request = Signal(object)
+    preview_request = Signal(object)
     stopping = Signal()
     def __init__(self, state_dir, root=None):
         super().__init__()
@@ -162,11 +184,16 @@ class Viewer(ViewerChrome, QMainWindow):
         self.selection = None
         self.read_only = True
         self.busy = False
+        self.operation_text = ''
+        self.include_subfolders = True
         self.scan_pending = False
         self.rotation = {}
         self.saved = {}
         self.direction = 1
         self.zoom = False
+        self.zoom_factor = None  # None retains Z's native-resolution view.
+        self.zoom_anchor = None
+        self.photo_identity = None
         self.latencies = []
         self.jobs = {}
         self.closing = False
@@ -192,7 +219,7 @@ class Viewer(ViewerChrome, QMainWindow):
         self.stack.addWidget(self.video)
         layout.addWidget(self.stack, 1)
         self.overlay = QLabel('Read-only mode • Ctrl+O open folder • F1 help')
-        self.filmstrip = QListWidget()
+        self.filmstrip = Filmstrip()
         self.filmstrip.setFlow(QListWidget.Flow.LeftToRight)
         self.filmstrip.setViewMode(QListWidget.ViewMode.IconMode)
         self.filmstrip.setWrapping(False)
@@ -218,11 +245,19 @@ class Viewer(ViewerChrome, QMainWindow):
         self.worker.progress.connect(self.accept_progress)
         self.worker.message.connect(self.show_message)
         self.worker.finished.connect(self.operation_finished)
+        self.worker.operation_status.connect(self.set_operation_status)
         self.worker.events.connect(self.pick_event)
         self.worker.restored.connect(self.restore_session)
         self.worker.initialized.connect(lambda settings: self.initialize(settings, root))
-        self.worker.previewed.connect(self.show_transfer_preview)
         self.thread.start()
+        self.preview_thread = QThread()
+        self.preview_worker = PreviewWorker()
+        self.preview_worker.moveToThread(self.preview_thread)
+        self.preview_request.connect(self.preview_worker.prepare)
+        self.preview_worker.ready.connect(self.preview_ready)
+        self.preview_worker.failed.connect(self.preview_failed)
+        self.preview_thread.finished.connect(self.preview_worker.deleteLater)
+        self.preview_thread.start()
         self.setup_chrome()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.scan)
@@ -248,6 +283,8 @@ class Viewer(ViewerChrome, QMainWindow):
         self.request.emit(('initialize', None))
 
     def initialize(self, settings, requested_root):
+        self.include_subfolders = settings.get('include_subfolders', True)
+        self.subfolders_action.setChecked(self.include_subfolders)
         self.timezone = settings['timezone']
         self.cache.budget = settings['budget']
         self.grid.set_thumbnail_size(settings.get('thumbnail_size', 200))
@@ -296,6 +333,8 @@ class Viewer(ViewerChrome, QMainWindow):
         if self.closing or root != self.root:
             return
         self.scan_pending = False
+        if not self.include_subfolders:
+            items = [i for i in items if Path(i.path).parent == Path(self.root)]
         if self.event_folder:
             self.queue_items = items
             return
@@ -303,7 +342,24 @@ class Viewer(ViewerChrome, QMainWindow):
 
     def accept_event_scan(self, folder, items):
         if not self.closing and folder == self.event_folder:
+            if not self.include_subfolders:
+                items = [i for i in items if Path(i.path).parent == Path(folder)]
             self.apply_items(items)
+
+    def set_include_subfolders(self, enabled):
+        if self.busy:
+            self.subfolders_action.setChecked(self.include_subfolders)
+            return
+        self.include_subfolders = enabled
+        self.subfolders_action.setChecked(enabled)
+        self.request.emit(('scope', enabled))
+        if not enabled:
+            self.queue_items = [i for i in self.queue_items if Path(i.path).parent == Path(self.root)]
+            folder = Path(self.event_folder or self.root)
+            self.apply_items([i for i in self.items if Path(i.path).parent == folder])
+        self.update_overlay()
+        self.reveal_toolbar()
+        self.scan()
 
     def apply_items(self, items):
         current = self.current()
@@ -453,14 +509,32 @@ class Viewer(ViewerChrome, QMainWindow):
             self.canvas.setWidgetResizable(True)
             pixmap = pixmap.scaled(self.stack.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         else:
+            if self.zoom_factor is not None:
+                fit = pixmap.size().scaled(self.canvas.viewport().size(), Qt.AspectRatioMode.KeepAspectRatio)
+                self.zoom_factor = self.bounded_zoom_factor(fit, self.zoom_factor)
+                target = QSize(max(1, round(fit.width() * self.zoom_factor)),
+                               max(1, round(fit.height() * self.zoom_factor)))
+                pixmap = pixmap.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             self.canvas.setWidgetResizable(False)
             self.image.setFixedSize(pixmap.size())
         self.image.setPixmap(pixmap)
+        self.photo_identity = item.identity
+        if self.zoom_anchor is not None:
+            identity, x, y, cursor = self.zoom_anchor
+            self.zoom_anchor = None
+            if identity == item.identity and self.zoom:
+                self.canvas.horizontalScrollBar().setValue(round(x * pixmap.width() - cursor.x()))
+                self.canvas.verticalScrollBar().setValue(round(y * pixmap.height() - cursor.y()))
         self.latencies.append((time.perf_counter() - self.started) * 1000)
 
     def update_overlay(self):
+        if self.busy and self.operation_text:
+            self.overlay.setText(self.operation_text)
+            self.update_selection_ui()
+            return
         item = self.current()
         mode = 'EVENT BROWSE · READ ONLY' if self.event_folder else 'READ ONLY · Ctrl+W to authorize' if self.read_only else 'ORGANIZING ENABLED'
+        mode += ' · ' + ('Including subfolders' if self.include_subfolders else 'This folder only')
         if not item:
             self.overlay.setText(f'{mode} • {self.root} • Ctrl+O open • F1 help')
             self.update_selection_ui()
@@ -534,7 +608,45 @@ class Viewer(ViewerChrome, QMainWindow):
     def toggle_zoom(self):
         self.focus_mode()
         self.zoom = not self.zoom
+        self.zoom_factor = None
+        self.zoom_anchor = None
         self.display()
+
+    def zoom_photo_wheel(self, event):
+        item = self.current()
+        pixmap = self.image.pixmap()
+        if (self.busy or self.mode != 'focus' or not item
+                or Path(item.path).suffix.lower() in VIDEO
+                or self.photo_identity != item.identity or pixmap is None or pixmap.isNull()):
+            return False
+        delta = event.pixelDelta().y() / 100 if not event.pixelDelta().isNull() else event.angleDelta().y() / 120
+        if not delta:
+            return False
+        cursor = self.canvas.viewport().mapFromGlobal(event.globalPosition().toPoint())
+        origin = self.image.mapTo(self.canvas.viewport(), QPoint(0, 0))
+        origin += QPoint((self.image.width() - pixmap.width()) // 2,
+                         (self.image.height() - pixmap.height()) // 2)
+        x = max(0., min(1., (cursor.x() - origin.x()) / pixmap.width()))
+        y = max(0., min(1., (cursor.y() - origin.y()) / pixmap.height()))
+        fit = pixmap.size().scaled(self.canvas.viewport().size(), Qt.AspectRatioMode.KeepAspectRatio)
+        factor = (self.zoom_factor if self.zoom_factor is not None else pixmap.width() / max(1, fit.width())) if self.zoom else 1.
+        self.zoom_factor = self.bounded_zoom_factor(fit, factor * 1.2 ** max(-10., min(10., delta)))
+        self.zoom = self.zoom_factor > 1.001
+        self.zoom_anchor = (item.identity, x, y, cursor) if self.zoom else None
+        self.started = time.perf_counter()
+        # Request full resolution once; subsequent wheel steps reuse its cache key.
+        # Keep the current picture visible while that first decode is pending.
+        self.schedule_images()
+        self.reveal_toolbar()
+        event.accept()
+        return True
+
+    @staticmethod
+    def bounded_zoom_factor(fit, requested):
+        # QLabel stores the scaled pixmap. Bound that allocation on large monitors.
+        limit = min(8., 8192 / max(1, fit.width(), fit.height()),
+                    (32_000_000 / max(1, fit.width() * fit.height())) ** .5)
+        return max(1., min(limit, requested))
 
     def rotate(self, angle):
         if self.current():
@@ -544,6 +656,8 @@ class Viewer(ViewerChrome, QMainWindow):
             self.save_session()
 
     def mark_start(self):
+        if self.busy:
+            return
         if self.event_folder:
             self.read_only_feedback()
             return
@@ -555,6 +669,8 @@ class Viewer(ViewerChrome, QMainWindow):
             self.save_session()
 
     def exclude(self):
+        if self.busy:
+            return
         if self.event_folder:
             self.read_only_feedback()
             return
@@ -592,7 +708,8 @@ class Viewer(ViewerChrome, QMainWindow):
         except ValueError:
             self.show_message('Current item was not in the original selection snapshot. Mark a new start to include new files.')
             return
-        chosen = [i for i in self.items if i.identity in set(ids)]
+        selected = set(ids)
+        chosen = [i for i in self.items if i.identity in selected]
         if not chosen:
             return
         description, ok = QInputDialog.getText(self, 'Finish event (inclusive)', 'Event description:')
@@ -610,7 +727,30 @@ class Viewer(ViewerChrome, QMainWindow):
     def confirm_transfer(self, items, destination, warning='', kind='assignment', clear_selection=False):
         if not items or not self.writable():
             return
-        self.request.emit(('preview', (items, destination, warning, kind, clear_selection)))
+        self.busy = True
+        self.preview_snapshot = [(i.identity, i.signature, i.path) for i in self.items]
+        self.set_operation_status('Preparing review… Checking destination filenames; no files are being transferred.')
+        self.preview_request.emit((items, Path(destination), warning, kind, clear_selection))
+
+    def set_operation_status(self, text):
+        self.operation_text = text
+        self.overlay.setText(text)
+        self.reveal_toolbar()
+
+    def preview_failed(self, message):
+        self.busy = False
+        self.operation_text = ''
+        self.update_overlay()
+        self.show_message(message)
+
+    def preview_ready(self, data):
+        self.busy = False
+        self.operation_text = ''
+        self.update_overlay()
+        if self.preview_snapshot != [(i.identity, i.signature, i.path) for i in self.items]:
+            self.show_message('Files changed while preparing the review. Review the selection again.')
+            return
+        self.show_transfer_preview(data)
 
     def show_transfer_preview(self, preview_data):
         items, destination, warning, kind, clear_selection = preview_data
@@ -642,7 +782,7 @@ class Viewer(ViewerChrome, QMainWindow):
         selected_ids = {i.identity for i in items}
         self.next_identity = next((i.identity for i in self.items[self.position + 1:] if i.identity not in selected_ids), None)
         self.busy = True
-        self.overlay.setText('Verifying transfer… Originals are preserved until every destination verifies.')
+        self.set_operation_status('Transfer queued… Waiting for background indexing and video file release. Originals are preserved until every destination verifies.')
         self.release_video_then(lambda: self.request.emit(('transfer', (pairs, kind))))
 
     def add_existing(self):
@@ -738,6 +878,7 @@ class Viewer(ViewerChrome, QMainWindow):
     def undo(self):
         if self.writable():
             self.busy = True
+            self.set_operation_status('Undo queued… Waiting for background indexing and video file release.')
             self.release_video_then(lambda: self.request.emit(('undo', None)))
 
     def release_video_then(self, callback):
@@ -751,11 +892,13 @@ class Viewer(ViewerChrome, QMainWindow):
 
     def operation_finished(self, kind):
         self.busy = False
+        self.operation_text = ''
         if kind == 'error':
             self.next_identity = None
         if kind != 'error' and getattr(self, 'clear_after', False):
             self.selection = None
         self.clear_after = False
+        self.update_overlay()
         self.save_session()
         self.scan()
 
@@ -812,4 +955,6 @@ class Viewer(ViewerChrome, QMainWindow):
         self.stopping.emit()
         self.thread.quit()
         self.thread.wait()
+        self.preview_thread.quit()
+        self.preview_thread.wait()
         event.accept()

@@ -1,5 +1,21 @@
 # Validation record
 
+## Mouse-wheel browsing
+
+On 2026-12-10, all **60 regression tests passed in 86.01 seconds** (`test-results/pytest-wheel.xml`). Added Qt event tests cover vertical-wheel and horizontal touchpad scrolling in the filmstrip, boundary clamping, unchanged current photo/event selection, navigation after scrolling, pointer-anchored photo zoom, reuse of the full-resolution cache entry, return to fitted viewing, and the existing Z native-resolution toggle. After adding a scaled-pixmap allocation cap for large monitors, both wheel tests passed again in 4.58 seconds. These checks used synthetic images and offscreen Qt events.
+
+## Explorer right-click launcher
+
+On 2026-12-10, the installer was corrected to remove `MultiSelectModel=Single` from the folder-background verb, including existing installations. Item/file verbs retain their single-selection restriction. All five Explorer tests passed, including a new upgrade/reinstall regression. The corrected registration was installed and read back. A native visual check was blocked because the computer-use tool mislabeled the Explorer window as Tautulli; the user subsequently confirmed visibility with a screenshot of the corrected background menu.
+
+On 2026-12-09, all **57 tests passed in 82.07 seconds** (`test-results/pytest-explorer.xml`). Added tests cover file-to-containing-folder resolution, missing paths, Windows command-line parsing with spaces/Unicode and drive roots, launch from an unrelated working directory, and an actual offscreen app launch from a synthetic photo. That launch persisted the containing folder as its root and left the photo unchanged. The four per-user registry commands (folder, folder background, drive, and file) were installed and read back successfully. Explorer's visible menu was not manually exercised.
+
+## Event preview responsiveness and subfolder browsing
+
+The full regression suite passed **53 tests in 79.07 seconds** on 2026-11-20 (`test-results/pytest-scope.xml`). Five added cases cover a review completing within a two-second test deadline while metadata scanning is deliberately blocked; collision and stale-preview refusal; the subfolder preference surviving restart while preserving current identity and selection; root-only scans never sending nested copies to metadata extraction; and progress reporting retaining whole-batch verification before source cleanup. The progress test also verifies that a failing display callback cannot interrupt undo; its strengthened assertions passed separately in 0.37 seconds.
+
+The original mode-switching, keyboard focus, spatial navigation, live-update, thumbnail-cache, video, undo, and crash-recovery tests all passed. Tests used disposable synthetic media. Actual transfers still serialize behind an in-flight scan, with an explicit queued status; preview checks no longer share that queue. The reported 30-second delay was not timed against the user's archive, and no real media was transferred during this change.
+
 ## Video hang fix
 
 The regression suite now has 48 tests. The reported photo → S → video → S → Left sequence is exercised with generated H.264 and 3840×2160/60-fps HEVC media, including repeated rapid entry/exit. Tests verify that S and filmstrip layout changes do not restart the video helper, navigation remains responsive, selection survives, and full-size video-poster decodes are not scheduled. Additional tests inject a hung process, a crashing process, and malformed output; validate stale-frame rejection; and exercise pause/resume, replay, and file-handle release before a transfer can begin.

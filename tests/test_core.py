@@ -65,6 +65,55 @@ def test_bulk_assignment_and_verified_undo(collection):
         engine.undo()
 
 
+def test_progress_preserves_batch_verification_before_cleanup(collection):
+    root, cat = collection
+    sources = files(root)
+    destinations = [root / '2026 Test' / p.name for p in sources]
+    messages = []
+    checks = []
+    def progress(message):
+        messages.append(message)
+        if message.startswith('Copying'):
+            checks.append(all(p.exists() for p in sources))
+        if message.startswith('All destinations verified'):
+            checks.append(all(p.exists() for p in sources))
+            checks.append([digest(p) for p in sources] == [digest(p) for p in destinations])
+    TransferEngine(root, cat, progress=progress).transfer(list(zip(sources, destinations)))
+    assert len([m for m in messages if m.startswith('Copying')]) == 3
+    assert checks == [True] * 5
+    assert messages[-1] == 'Transfer complete.'
+    assert not any(p.exists() for p in sources)
+    def broken_display(message):
+        raise RuntimeError('Display unavailable')
+    TransferEngine(root, cat, progress=broken_display).undo()
+    assert all(p.exists() for p in sources)
+
+
+def test_root_only_index_does_not_extract_nested_copies(collection, monkeypatch):
+    root, cat = collection
+    Image.new('RGB', (20, 20)).save(root / '20260614_120000.jpg')
+    nested = root / 'Copies'
+    nested.mkdir()
+    Image.new('RGB', (20, 20)).save(nested / '20260615_120000.jpg')
+    from event_horizon import indexer as module
+    calls = []
+    original = module.extract_batch
+    def extract(paths):
+        calls.extend(paths)
+        return original(paths)
+    monkeypatch.setattr(module, 'extract_batch', extract)
+    scanner = Indexer(root, cat, include_subfolders=False)
+    scanner.scan()
+    time.sleep(1.05)
+    items = scanner.scan()
+    assert len(items) == 1
+    assert calls and all(p.parent == root for p in calls)
+    scanner.include_subfolders = True
+    scanner.scan()
+    time.sleep(1.05)
+    assert len(scanner.scan()) == 2
+
+
 def test_collisions_preserve_all_sources(collection):
     root, cat = collection
     sources = files(root)

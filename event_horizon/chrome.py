@@ -117,6 +117,12 @@ class ViewerChrome:
         ]
         for title, entries in groups:
             menu = self.command_menu.addMenu(title)
+            if title == 'Browse':
+                self.subfolders_action = menu.addAction('Include subfolders')
+                self.subfolders_action.setCheckable(True)
+                self.subfolders_action.setChecked(self.include_subfolders)
+                self.subfolders_action.triggered.connect(self.set_include_subfolders)
+                menu.addSeparator()
             for label, shortcut, callback in entries:
                 action = menu.addAction(label + ('\t' + shortcut if shortcut else ''))
                 action.triggered.connect(callback)
@@ -131,6 +137,10 @@ class ViewerChrome:
         self.reveal_toolbar()
 
     def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Type.Wheel
+                and watched in (self.image, self.canvas.viewport())
+                and self.zoom_photo_wheel(event)):
+            return True
         if isinstance(watched, QWidget) and (watched is self or self.isAncestorOf(watched)):
             if event.type() in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress):
                 self.reveal_toolbar()
@@ -257,7 +267,7 @@ class ViewerChrome:
         self.place_chrome()
 
     def clear_selection(self):
-        if self.event_folder:
+        if self.event_folder or self.busy:
             return
         self.selection = None
         self.update_overlay()
@@ -321,7 +331,7 @@ class ViewerChrome:
         title.setWordWrap(True)
         layout.addWidget(title)
         for heading, lines in [
-            ('VIEW', 'G  Focus / contact sheet     Enter  Open highlighted photo\nArrows  Navigate (spatially in grid)     Home / End  First / last\nPage Up / Down  Grid page     Tab  Filmstrip     P  Pin toolbar\nSpace  Play / pause video     F11  Full screen     Z  Full resolution\nF10  Open command menu'),
+            ('VIEW', 'G  Focus / contact sheet     Enter  Open highlighted photo\nArrows  Navigate (spatially in grid)     Home / End  First / last\nPage Up / Down  Grid page     Tab  Filmstrip     P  Pin toolbar\nWheel over strip  Scroll sideways     Wheel over photo  Zoom\nSpace  Play / pause video     F11  Full screen     Z  Full resolution\nF10  Open command menu'),
             ('ORGANIZE', 'S  Mark first item     F  Finish, including the current item\nX  Exclude / include     A  Add to event     M  Misc\nDelete  Recoverable deletion     Ctrl+Z  Verified Undo\nCtrl+W  Explicitly authorize organizing for the selected root'),
             ('BROWSE & SETTINGS', 'Ctrl+O  Choose root     Ctrl+E  Browse event read-only\nCtrl+U  Return to unorganized queue\nCtrl+, / Ctrl+.  Display rotation     Ctrl+T  Timezone\nCtrl+B  Cache budget     Ctrl+R  Recovery report\nH / ? / F1  This guide     Esc  Close overlay / leave mode')]:
             label = QLabel(heading + '\n\n' + lines)

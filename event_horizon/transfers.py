@@ -111,7 +111,7 @@ def protected_source(path):
 
 
 class TransferEngine:
-    def __init__(self, root, catalog, fault=None, retain_sources=False):
+    def __init__(self, root, catalog, fault=None, retain_sources=False, progress=None):
         configured_root = Path(root).absolute()
         if configured_root.is_symlink() or configured_root.is_junction():
             raise ValueError('Select a physical root directory, not a link or junction.')
@@ -119,8 +119,17 @@ class TransferEngine:
         self.catalog = catalog
         self.fault = fault or (lambda phase, manifest: None)
         self.retain_sources = retain_sources
+        self.progress = progress or (lambda text: None)
+
+    def report(self, text):
+        # Presentation must never affect transaction safety or recovery.
+        try:
+            self.progress(text)
+        except Exception:
+            pass
 
     def transfer(self, pairs, kind='assignment', expected=None, undo_of=None):
+        self.report('Checking transfer paths and available space…')
         ident = uuid.uuid4().hex
         manifest = {'root': str(self.root), 'kind': kind, 'files': [], 'retain_sources': self.retain_sources, 'undo_of': undo_of}
         sources, destinations = set(), set()
@@ -142,6 +151,12 @@ class TransferEngine:
         def state(phase):
             self.catalog.journal(ident, phase, manifest)
             self.fault(phase, manifest)
+            labels = {'verified': 'All temporary copies verified. Publishing destinations…',
+                      'finalizing': 'Verifying published destinations…',
+                      'finalized': 'All destinations verified. Locking copies before source cleanup…',
+                      'cleaning': 'Removing verified sources…', 'complete': 'Transfer complete.'}
+            if phase in labels:
+                self.report(labels[phase])
 
         state('planned')
         try:
@@ -158,8 +173,9 @@ class TransferEngine:
                         safe_path(self.root, directory)
                     locks.enter_context(protected_directory(directory))
                 cleanup = []
-                for f in manifest['files']:
+                for number, f in enumerate(manifest['files'], 1):
                     src = safe_path(self.root, f['source'])
+                    self.report(f"Hashing source {number}/{len(manifest['files'])}: {src.name}")
                     cleanup.append(locks.enter_context(protected_source(src)))
                     if signature(src) != f['signature']:
                         raise OSError('Source changed before lock')
@@ -167,8 +183,9 @@ class TransferEngine:
                     if expected and expected.get(str(src)) != f['hash']:
                         raise OSError('Source differs from the journal checksum; preserved')
                 state('hashed')
-                for f in manifest['files']:
+                for number, f in enumerate(manifest['files'], 1):
                     dst = safe_path(self.root, f['destination'])
+                    self.report(f"Copying and verifying {number}/{len(manifest['files'])}: {dst.name}")
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     safe_path(self.root, dst)
                     with shared_read(f['source']) as source, open(f['temporary'], 'xb') as target:

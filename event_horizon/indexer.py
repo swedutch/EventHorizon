@@ -17,10 +17,11 @@ class Item:
 
 
 class Indexer:
-    def __init__(self, root, catalog, timezone='America/Los_Angeles'):
+    def __init__(self, root, catalog, timezone='America/Los_Angeles', include_subfolders=True):
         self.root = Path(root).resolve()
         self.catalog = catalog
         self.timezone = timezone
+        self.include_subfolders = include_subfolders
         self.observed = {}
         self.unsettled = True
 
@@ -32,6 +33,8 @@ class Indexer:
         pending = []
         import json
         for directory, folders, files in os.walk(self.root, followlinks=False):
+            if not self.include_subfolders:
+                folders.clear()
             folders[:] = [f for f in folders if not f.startswith('.') and not
                           (Path(directory) == self.root and EVENT.match(f)) and
                           not Path(directory, f).is_symlink() and not Path(directory, f).is_junction()]

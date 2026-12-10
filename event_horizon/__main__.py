@@ -10,10 +10,18 @@ from .diagnostics import install_diagnostics
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--root')
+    roots = parser.add_mutually_exclusive_group()
+    roots.add_argument('--root')
+    roots.add_argument('--open-path', help='Open a folder, or the containing folder of a file')
     parser.add_argument('--state-dir', default=str(Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'EventHorizon'))
     parser.add_argument('--smoke-seconds', type=int, default=0)
     args = parser.parse_args()
+    if args.open_path:
+        from .explorer import folder_for_path
+        try:
+            args.root = str(folder_for_path(args.open_path))
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     app = QApplication(sys.argv)
     close_diagnostics = install_diagnostics(args.state_dir)
     window = Viewer(args.state_dir, args.root)

@@ -3,8 +3,8 @@ from dataclasses import replace
 from pathlib import Path
 import pytest
 from PIL import Image
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QImage
+from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QSize
+from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout, QLineEdit, QLabel
 from PySide6.QtWidgets import QMessageBox
@@ -13,6 +13,84 @@ from event_horizon.contact_sheet import ContactSheet
 from event_horizon.indexer import Item
 from event_horizon.cache import ImageCache
 from test_viewer import wait
+
+
+def send_wheel(widget, angle=QPoint(0, 0), pixels=QPoint(0, 0), point=None):
+    point = point or widget.rect().center()
+    event = QWheelEvent(QPointF(point), QPointF(widget.mapToGlobal(point)), pixels, angle,
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                        Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(widget, event)
+
+
+def test_filmstrip_wheel_scrolls_without_changing_photo(ui):
+    app, window, root = ui
+    window.navigate(20)
+    window.mark_start()
+    window.toggle_filmstrip()
+    app.processEvents()
+    selected = window.current().identity
+    bar = window.filmstrip.horizontalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(0)
+    send_wheel(window.filmstrip.viewport(), angle=QPoint(0, -120))
+    assert bar.value() > 0
+    previous = bar.value()
+    send_wheel(window.filmstrip.viewport(), pixels=QPoint(-25, 0))
+    assert bar.value() == previous + 25
+    send_wheel(window.filmstrip.viewport(), angle=QPoint(0, 120))
+    assert bar.value() < previous + 25
+    bar.setValue(bar.maximum())
+    send_wheel(window.filmstrip.viewport(), angle=QPoint(0, -120))
+    assert bar.value() == bar.maximum()
+    assert window.current().identity == selected
+    assert not window.zoom
+    assert window.selection.start == selected
+    window.navigate(1)
+    assert window.filmstrip.currentItem().data(Qt.ItemDataRole.UserRole) == window.position
+
+
+def test_photo_wheel_zoom_reuses_decode_and_preserves_selection(ui, monkeypatch):
+    app, window, root = ui
+    wait(app, lambda: not window.jobs and window.photo_identity == window.current().identity)
+    window.mark_start()
+    identity = window.current().identity
+    calls = []
+    original = window.cache.decode
+    def decode(item, width, height):
+        calls.append((item.identity, width, height))
+        return original(item, width, height)
+    monkeypatch.setattr(window.cache, 'decode', decode)
+    viewport = window.canvas.viewport()
+    initial = window.image.pixmap().size()
+    point = QPoint(viewport.width() * 2 // 3, viewport.height() // 2)
+    def image_point():
+        pixmap = window.image.pixmap()
+        origin = window.image.mapTo(viewport, QPoint(0, 0))
+        return ((point.x() - origin.x() - (window.image.width() - pixmap.width()) / 2) / pixmap.width(),
+                (point.y() - origin.y() - (window.image.height() - pixmap.height()) / 2) / pixmap.height())
+    anchor = image_point()
+    send_wheel(viewport, angle=QPoint(0, 120), point=point)
+    wait(app, lambda: not window.jobs and window.image.pixmap().width() > initial.width())
+    assert image_point() == pytest.approx(anchor, abs=.02)
+    first = window.image.pixmap().width()
+    send_wheel(viewport, angle=QPoint(0, 120))
+    assert window.image.pixmap().width() > first
+    assert window.zoom_factor == pytest.approx(1.44)
+    assert calls.count((identity, 65535, 65535)) == 1
+    send_wheel(viewport, angle=QPoint(0, -120))
+    assert window.image.pixmap().width() < first * 1.21
+    send_wheel(viewport, angle=QPoint(0, -1200))
+    wait(app, lambda: not window.jobs)
+    assert not window.zoom
+    assert window.current().identity == identity
+    assert window.selection.start == identity
+    assert window.canvas.widgetResizable()
+    window.toggle_zoom()
+    assert window.zoom and window.zoom_factor is None
+    assert window.image.pixmap().size() == QSize(320, 240)
+    window.toggle_zoom()
+    assert not window.zoom
 
 
 @pytest.fixture
@@ -60,6 +138,87 @@ def test_modes_spatial_navigation_and_selection(ui):
     QTest.keyClick(window.grid, Qt.Key.Key_G)
     assert window.filmstrip.isVisible()
     assert window.current().identity == identity
+
+
+def test_subfolder_scope_persists_and_preserves_selection(ui, tmp_path):
+    app, window, root = ui
+    nested = root / 'Backup copies'
+    nested.mkdir()
+    Image.new('RGB', (40, 40)).save(nested / '20260618_120000.jpg')
+    wait(app, lambda: len(window.items) == 46)
+    window.navigate(3)
+    window.mark_start()
+    selected = window.selection
+    identity = window.current().identity
+    window.subfolders_action.trigger()
+    assert not window.include_subfolders
+    assert len(window.items) == 45
+    assert window.current().identity == identity
+    assert window.selection is selected
+    assert 'This folder only' in window.overlay.text()
+    wait(app, lambda: not window.worker.indexer.include_subfolders)
+    # Stale in-flight recursive results cannot put hidden files back in the queue.
+    Image.new('RGB', (40, 40)).save(nested / '20260619_120000.jpg')
+    other = Viewer(tmp_path / 'state', str(root))
+    try:
+        wait(app, lambda: len(other.items) == 45)
+        assert not other.include_subfolders
+        assert not other.subfolders_action.isChecked()
+        assert other.read_only
+        assert len(window.items) == 45
+    finally:
+        other.close()
+    window.set_include_subfolders(True)
+    wait(app, lambda: len(window.items) == 47)
+    assert window.current().identity == identity
+    assert window.selection is selected
+
+
+def test_preview_does_not_wait_for_metadata_scan(ui, monkeypatch):
+    import threading
+    app, window, root = ui
+    entered, release = threading.Event(), threading.Event()
+    original = window.worker.indexer.scan
+    def slow_scan(*args):
+        entered.set()
+        release.wait(10)
+        return original(*args)
+    monkeypatch.setattr(window.worker.indexer, 'scan', slow_scan)
+    window.worker.dirty = True
+    window.scan()
+    wait(app, entered.is_set)
+    previews = []
+    monkeypatch.setattr(window, 'show_transfer_preview', previews.append)
+    window.read_only = False  # Synthetic fixture only.
+    try:
+        window.confirm_transfer([window.current()], root / '2026 Test')
+        assert window.busy
+        assert 'Preparing review' in window.overlay.text()
+        wait(app, lambda: bool(previews), timeout=2)
+        assert not release.is_set()
+        assert not window.busy
+        assert not (root / '2026 Test').exists()
+    finally:
+        release.set()
+        wait(app, lambda: not window.scan_pending)
+
+
+def test_preview_rejects_collisions_and_stale_items(ui, monkeypatch):
+    app, window, root = ui
+    messages = []
+    monkeypatch.setattr(window, 'show_message', messages.append)
+    window.read_only = False
+    window.confirm_transfer([window.current()], root)
+    wait(app, lambda: bool(messages))
+    assert 'collisions' in messages[-1]
+    assert not window.busy
+    messages.clear()
+    window.confirm_transfer([window.current()], root / '2026 Test')
+    window.apply_items(window.items[1:])
+    wait(app, lambda: bool(messages))
+    assert 'Files changed' in messages[-1]
+    assert not window.busy
+
 
 
 def test_grid_uses_only_bounded_thumbnail_requests(ui, monkeypatch):
